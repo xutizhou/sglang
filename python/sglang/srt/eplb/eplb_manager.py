@@ -118,8 +118,13 @@ class EPLBManager:
         logger.info("[EPLBManager] rebalance start")
 
         enable_timing = self._rebalance_layers_per_chunk is None
+        # An EvenMoE planner plans from host counts one forward pass after the
+        # dump, so a check that moves nothing never waits for the GPU.
+        plan_on_host = (
+            self._moe_load_balancer is not None and not is_post_scale_rebalance
+        )
 
-        if enable_timing:
+        if enable_timing and not plan_on_host:
             torch.get_device_module().synchronize()
             time_start = time.time()
 
@@ -135,10 +140,32 @@ class EPLBManager:
         if not self._check_rebalance_needed(average_utilization_rate_over_window):
             return
 
+        if (
+            plan_on_host
+            and isinstance(logical_count, torch.Tensor)
+            and logical_count.is_cuda
+        ):
+            host_count = torch.empty(
+                logical_count.shape, dtype=logical_count.dtype, pin_memory=True
+            )
+            host_count.copy_(logical_count, non_blocking=True)
+            copied = torch.cuda.Event()
+            copied.record()
+            yield
+            copied.synchronize()
+            logical_count = host_count
+        if enable_timing and plan_on_host:
+            time_start = time.time()
+
         expert_location_metadata = self._compute_expert_location_metadata(
             logical_count,
             broadcast_over_world=is_post_scale_rebalance,
+            counts_on_host=plan_on_host,
         )
+        if expert_location_metadata is get_global_expert_location_metadata():
+            # The planner kept every layer (see init_by_eplb).
+            logger.info("[EPLBManager] rebalance end: placement unchanged")
+            return
 
         on_placement_committed = None
         if self._moe_load_balancer is not None:
@@ -148,7 +175,27 @@ class EPLBManager:
                 commit_placement, self._moe_load_balancer, get_context()
             )
 
-        update_layer_ids_chunks = self._compute_update_layer_ids_chunks()
+        # Move and re-commit only the layers whose placement changed.
+        live_metadata = get_global_expert_location_metadata()
+        changed_layer_ids = {
+            layer_id
+            for layer_id in self._get_model().routed_experts_weights_of_layer.keys()
+            if not torch.equal(
+                live_metadata.physical_to_logical_map_cpu[layer_id],
+                expert_location_metadata.physical_to_logical_map_cpu[layer_id],
+            )
+        }
+        if not changed_layer_ids:
+            logger.info("[EPLBManager] rebalance end: placement unchanged")
+            return
+        update_layer_ids_chunks = [
+            chunk
+            for chunk in (
+                [layer_id for layer_id in chunk if layer_id in changed_layer_ids]
+                for chunk in self._compute_update_layer_ids_chunks()
+            )
+            if chunk
+        ]
         all_update_layer_ids = [
             layer_id for chunk in update_layer_ids_chunks for layer_id in chunk
         ]
@@ -189,13 +236,14 @@ class EPLBManager:
         logger.info(msg)
 
     def _compute_expert_location_metadata(
-        self, logical_count, *, broadcast_over_world: bool
+        self, logical_count, *, broadcast_over_world: bool, counts_on_host: bool = False
     ) -> ExpertLocationMetadata:
         if not broadcast_over_world:
             return ExpertLocationMetadata.init_by_eplb(
                 self._model_config,
                 logical_count,
                 moe_load_balancer=self._moe_load_balancer,
+                counts_on_host=counts_on_host,
             )
 
         current_metadata = get_global_expert_location_metadata()

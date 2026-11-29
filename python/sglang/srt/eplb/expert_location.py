@@ -196,12 +196,14 @@ class ExpertLocationMetadata:
         *,
         use_flat_topology: bool = False,
         moe_load_balancer=None,
+        counts_on_host: bool = False,
     ):
         if not isinstance(logical_count, torch.Tensor):
             logical_count = torch.tensor(logical_count)
         if len(logical_count.shape) == 2:
             logical_count = logical_count.unsqueeze(0)
-        logical_count = logical_count.to(get_device().device)
+        if not counts_on_host:
+            logical_count = logical_count.to(get_device().device)
 
         common = ExpertLocationMetadata._init_common(model_config)
 
@@ -252,6 +254,19 @@ class ExpertLocationMetadata:
             )
             plan = moe_load_balancer.plan_placement(request)
             maps = to_sglang_maps(plan)
+            live = get_global_expert_location_metadata()
+            if (
+                counts_on_host
+                and live is not None
+                and not maps.routing_metadata
+                and maps.physical_to_logical_map.device.type == "cpu"
+                and torch.equal(
+                    maps.physical_to_logical_map.to(torch.int64),
+                    live.physical_to_logical_map_cpu.to(torch.int64),
+                )
+            ):
+                # The planner kept every layer: reuse the committed metadata.
+                return live
             physical_to_logical_map = maps.physical_to_logical_map
             logical_to_all_physical_map = maps.logical_to_all_physical_map
             mlb_routing_metadata = maps.routing_metadata
