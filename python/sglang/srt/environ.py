@@ -612,6 +612,10 @@ class Envs:
     )
     SGLANG_DSPARK_ACCEPT_TAIL_MIN_BS = EnvInt(1)
     SGLANG_DSPARK_ACCEPT_TAIL_MAX_BS = EnvInt(0)
+    # PD prefill with a DeepSeek-V4 (MoE) DSpark draft: keep only the context-KV
+    # injection weights (drop the draft's MoE / q / o projections / heads) so the
+    # freed memory sizes the KV pool. Off restores the full draft on the prefill.
+    SGLANG_DSPARK_PRUNE_MOE_DRAFT_ON_PD_PREFILL = EnvBool(True)
     # Static verify graphs stage the draft KV store; the next draft graph
     # writes it on a side stream forked at its head, joined at its first KV store.
     SGLANG_DSPARK_DEFER_CONTEXT_KV = EnvBool(

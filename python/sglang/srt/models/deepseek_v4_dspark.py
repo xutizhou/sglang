@@ -826,6 +826,28 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
     def enable_confidence_head(self) -> bool:
         return self.confidence_head is not None
 
+    def prune_to_ctx_kv_injection(self) -> None:
+        """PD prefill: the draft only writes the context rows' KV
+        (project_commit_kv + store_commit_kv: stage 0's main_proj / main_norm,
+        each stage's wkv / kv_norm / rope). Drop the MoE FFNs, the query and
+        output projections and the heads so their memory goes to the KV pool."""
+        before = torch.cuda.memory_allocated() if torch.cuda.is_available() else 0
+        self.markov_head = None
+        self.confidence_head = None
+        for stage in self.stages:
+            stage.mlp = None
+            attn = stage.self_attn
+            for name in ("wq_a", "wq_b", "q_norm", "wo_a", "wo_b"):
+                if getattr(attn, name, None) is not None:
+                    setattr(attn, name, None)
+        torch.cuda.empty_cache()
+        if torch.cuda.is_available():
+            logger.info(
+                "DSpark V4 draft pruned to ctx KV injection (PD prefill): "
+                "freed %.2f GB",
+                (before - torch.cuda.memory_allocated()) / (1 << 30),
+            )
+
     def attach_shared_modules(
         self, *, embed_tokens: nn.Module, lm_head: nn.Module
     ) -> None:

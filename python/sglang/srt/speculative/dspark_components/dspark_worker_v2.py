@@ -557,7 +557,17 @@ class DSparkWorkerV2(BaseSpecWorker):
             simulate_acc_len=self._simulate_acc_len,
         )
 
-        if self._is_pd_prefill and not self._draft_is_moe:
+        # A PD prefill only injects the context KV. A MoE (DeepSeek-V4) draft can
+        # drop its experts too unless a DP prefill-coordination pass may still run
+        # the draft MoE for idle participation.
+        if self._is_pd_prefill and (
+            not self._draft_is_moe
+            or (
+                hasattr(self.draft_model, "prune_to_ctx_kv_injection")
+                and not self.enable_dp_spec_prefill_coordination
+                and envs.SGLANG_DSPARK_PRUNE_MOE_DRAFT_ON_PD_PREFILL.get()
+            )
+        ):
             self.draft_model.prune_to_ctx_kv_injection()
 
     def _build_verify_executor(self, **kwargs):
