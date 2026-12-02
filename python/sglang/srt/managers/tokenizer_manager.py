@@ -1174,8 +1174,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     if obj.input_ids is not None and not self._reads_input_ids_late():
                         obj.input_ids = None
                         state.prompt_released = True
-                    async for response in self._wait_one_response(
-                        obj, request, state=state
+                    async for response in self._response_waiter(
+                        obj, request, state
                     ):
                         yield response
                 else:
@@ -2380,6 +2380,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         task.add_done_callback(self._lora_release_tasks.discard)
         return task
 
+    def _response_waiter(
+        self,
+        obj: Union[GenerateReqInput, EmbeddingReqInput],
+        request: Optional[fastapi.Request],
+        state: ReqState,
+    ):
+        # Only an acknowledged dispatch (MAAS_PREFILL_IPC_ACK) yields between the
+        # send and the waiter, so only it hands over the state taken before the
+        # send; otherwise the call is upstream's.
+        if self._ipc_ack_enabled:
+            return self._wait_one_response(obj, request, state=state)
+        return self._wait_one_response(obj, request)
+
     def _wait_one_response(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
@@ -2556,7 +2569,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     if tmp_obj.return_prompt_token_ids:
                         state.prompt_token_ids = list(tokenized_objs[i].input_ids)
                     generators.append(
-                        self._wait_one_response(tmp_obj, request, state=state)
+                        self._response_waiter(tmp_obj, request, state)
                     )
                     rids.append(tmp_obj.rid)
             else:
@@ -2576,7 +2589,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                             state.prompt_token_ids = list(tokenized_obj.input_ids)
                         await self._send_one_request(tokenized_obj)
                         generators.append(
-                            self._wait_one_response(tmp_obj, request, state=state)
+                            self._response_waiter(tmp_obj, request, state)
                         )
                         rids.append(tmp_obj.rid)
         else:
@@ -2616,7 +2629,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 state = self.rid_to_state[tmp_obj.rid]
                 request_states[tmp_obj.rid] = state
                 await self._send_one_request(tokenized_obj)
-                await self._wait_one_response(tmp_obj, request, state=state).__anext__()
+                await self._response_waiter(tmp_obj, request, state).__anext__()
 
             # Retain initial states until all warmups succeed so errors can
             # release their LoRA references. Sampling requests take ownership below.
@@ -2651,7 +2664,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         state.prompt_token_ids = list(tokenized_objs[i].input_ids)
                     await self._send_one_request(tokenized_obj)
                     generators.append(
-                        self._wait_one_response(tmp_obj, request, state=state)
+                        self._response_waiter(tmp_obj, request, state)
                     )
                     rids.append(tmp_obj.rid)
 
