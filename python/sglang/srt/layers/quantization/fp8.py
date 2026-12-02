@@ -2539,6 +2539,15 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 layer.w13_weight.data = layer.w13_weight.data.view(fp4_weight_dtype)
                 layer.w2_weight.data = layer.w2_weight.data.view(fp4_weight_dtype)
 
+                from sglang.srt.layers.moe.flashinfer_moe_ep import (
+                    build_fi_moe_ep_experts_weights,
+                    fi_moe_ep_overlay_enabled,
+                )
+
+                if fi_moe_ep_overlay_enabled():
+                    build_fi_moe_ep_experts_weights(layer)
+                    return
+
                 if get_moe_a2a_backend().is_megamoe():
                     from sglang.srt.layers.moe.mega_moe import (
                         build_mega_moe_experts_weights,

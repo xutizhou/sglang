@@ -1082,6 +1082,19 @@ class DeepseekV2MoE(nn.Module):
         the V2/V3 layer-boundary handoff. ``leave_output_sum`` returns those
         pieces with the selected finalize kernel, for
         a boundary that owns reduction and the replicated shared add."""
+        from sglang.srt.layers.moe.flashinfer_moe_ep import (
+            fi_moe_ep_overlay_enabled,
+            forward_fi_moe_ep,
+        )
+
+        if fi_moe_ep_overlay_enabled():
+            return forward_fi_moe_ep(
+                self,
+                hidden_states,
+                forward_batch,
+                input_ids_global=input_ids_global,
+            )
+
         from sglang.srt.layers.moe.gluon_backend import (
             forward_gluon_moe,
             should_use_gluon_moe,
