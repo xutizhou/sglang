@@ -3,6 +3,7 @@ from __future__ import annotations
 import functools
 import json
 import logging
+import logging.config  # configure_logger(): SGLANG_LOGGING_CONFIG_PATH -> dictConfig in spawned subprocesses
 import os
 import re
 import socket
