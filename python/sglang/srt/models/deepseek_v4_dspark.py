@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import gc
 import logging
 from contextlib import nullcontext
 from typing import Iterable, List, Optional, Tuple
@@ -831,7 +832,9 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         (project_commit_kv + store_commit_kv: stage 0's main_proj / main_norm,
         each stage's wkv / kv_norm / rope). Drop the MoE FFNs, the query and
         output projections and the heads so their memory goes to the KV pool."""
-        before = torch.cuda.memory_allocated() if torch.cuda.is_available() else 0
+        # Device free memory: the weights may sit outside the caching allocator's
+        # stats (memory-saver / VMM paths), so memory_allocated() can miss them.
+        before = torch.cuda.mem_get_info()[0] if torch.cuda.is_available() else 0
         self.markov_head = None
         self.confidence_head = None
         for stage in self.stages:
@@ -840,12 +843,15 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             for name in ("wq_a", "wq_b", "q_norm", "wo_a", "wo_b"):
                 if getattr(attn, name, None) is not None:
                     setattr(attn, name, None)
+        # Modules can sit in reference cycles: collect them so empty_cache()
+        # returns their blocks before the KV pool is sized.
+        gc.collect()
         torch.cuda.empty_cache()
         if torch.cuda.is_available():
             logger.info(
                 "DSpark V4 draft pruned to ctx KV injection (PD prefill): "
                 "freed %.2f GB",
-                (before - torch.cuda.memory_allocated()) / (1 << 30),
+                (torch.cuda.mem_get_info()[0] - before) / (1 << 30),
             )
 
     def attach_shared_modules(
