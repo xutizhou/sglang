@@ -629,6 +629,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     tokenized_generate_req_type = TokenizedGenerateReqInput
     batch_tokenized_generate_req_type = BatchTokenizedGenerateReqInput
     canary_info_hook: Optional[CanaryInfoTokenizerManagerHook] = None
+    # MAAS_PREFILL_IPC_ACK acknowledged dispatch; set in __init__. The class-level
+    # default keeps upstream's synchronous dispatch for objects built without it.
+    _ipc_ack_enabled: bool = False
 
     # Set by whoever owns the event loop, and left None for Engine and grpc,
     # which own no server. Class-level to leave the frozen __init__ alone.

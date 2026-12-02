@@ -525,6 +525,10 @@ class Scheduler(
     rust_server: Optional[RustServer] = None
     # The alignment a truncated prefill chunk is cut to; None leaves it free.
     truncation_align_size: Optional[int] = None
+    # Set in __init__ from --enable-flexkv / --radix-cache-backend flexkv. A
+    # class-level default keeps the FlexKV call sites off for schedulers built
+    # without __init__ (unit-test stubs).
+    enable_flexkv: bool = False
 
     # Class-level default so on_idle's stall gate works even if a fork
     # overrides init_load_publisher (which would otherwise not set it).
