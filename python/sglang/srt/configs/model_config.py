@@ -1446,6 +1446,18 @@ class ModelConfig:
         return get_linear_attn_config(self.hf_config)
 
     @property
+    def is_deepseek_v4_arch(self) -> bool:
+        """DeepSeek-V4 hybrid-SWA architecture (the fork's ModelConfig field).
+
+        Read by the external FlexKV connector (flexkv.integration.sglang) to pick
+        its DSv4 multi-pool path; without it the connector treats the
+        DeepSeekV4TokenToKVPool as a plain MLA pool and fails at start-up.
+        """
+        return bool(getattr(self, "is_hybrid_swa", False)) and is_deepseek_v4(
+            self.hf_config
+        )
+
+    @property
     def has_asymmetric_kv(self) -> bool:
         """Whether K and V rows differ in width (MiMoV2 is 192 / 128).
 
