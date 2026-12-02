@@ -91,10 +91,8 @@ class TestFiMoeEpRows(CustomTestCase):
                         rows_by_rank,
                     )
                 )
-                self._n = tensors.hidden_states.shape[0]
 
             def compute_staged(self, *, output):
-                self.assert_rows = output.shape[0]
                 output.fill_(1.0)
 
         hidden, top_k, local = 8, 2, 7
@@ -126,10 +124,31 @@ class TestFiMoeEpRows(CustomTestCase):
             mock.patch.object(fi, "_prefill_cp_size", lambda: 1),
         ):
             out = fi.forward_fi_moe_ep(moe, x, batch)
-        # 10 rows per rank in chunks of at most 4: 3 equal chunks of 4, 4, 2 rows on every rank.
+        # The largest rank has 10 rows: 3 chunks of ceil(10 / 3) = 4 rows, the same 4, 4, 2 rows_by_rank on
+        # every rank; this rank's 7 rows go 4, 3, 0.
         self.assertEqual(staged, [(4, 4, [4] * 4), (3, 4, [4] * 4), (0, 2, [2] * 4)])
         self.assertEqual(tuple(out.shape), (local, hidden))
         self.assertTrue(bool((out == 1.0).all()))
+
+
+class TestFiMoeEpHook(CustomTestCase):
+    def test_deepseek_v2_moe_forward_takes_the_path_first(self):
+        from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
+
+        calls = []
+
+        def fake_forward(moe, hidden_states, forward_batch, input_ids_global=None):
+            calls.append((moe, hidden_states, forward_batch, input_ids_global))
+            return "fi"
+
+        moe, x, batch, ids = object(), torch.zeros(2, 4), object(), torch.zeros(2)
+        with (
+            mock.patch.object(fi, "fi_moe_ep_overlay_enabled", lambda: True),
+            mock.patch.object(fi, "forward_fi_moe_ep", fake_forward),
+        ):
+            out = DeepseekV2MoE.forward(moe, x, batch, input_ids_global=ids)
+        self.assertEqual(out, "fi")
+        self.assertEqual(calls, [(moe, x, batch, ids)])
 
 
 if __name__ == "__main__":
