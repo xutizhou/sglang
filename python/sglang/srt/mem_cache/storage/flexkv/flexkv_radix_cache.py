@@ -3,8 +3,8 @@
 This module exposes :class:`FlexKVRadixCache`, a subclass of
 :class:`sglang.srt.mem_cache.radix_cache.RadixCache` that delegates
 host-side prefix storage to a FlexKV ``KVManager``. The design mirrors
-``LMCRadixCache`` (the LMCache integration) so the scheduler-side
-contract is identical:
+the two-phase external-cache integration pattern, so the scheduler-side
+contract is:
 
 * MP (synchronous) mode — the default.
   ``match_prefix`` fires only a FlexKV LOOKUP and returns ``host_hit_length``;
@@ -51,6 +51,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
     MatchResult,
 )
+from sglang.srt.mem_cache.capacity import evict_to_free_tokens, shares_memory
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey, TreeNode
 from sglang.srt.mem_cache.storage.flexkv.flexkv_cache_lifecycle import (
     FlexKVCacheLifecycleMixin,
@@ -156,7 +157,7 @@ class FlexKVRadixCache(FlexKVCacheLifecycleMixin, RadixCache):
         # Same hook HiCache uses: scheduler.release_host_resources → destroy().
         self.token_to_kv_pool_host = FlexKVHostReleaseShim(self.flexkv_connector)
 
-        # CUDA streams (mirroring LMCRadixCache).
+        # CUDA stream for the asynchronous D2H stores.
         self.store_stream = torch.cuda.Stream()
 
         # Two-phase MP load: stash marker between ``match_prefix`` and
@@ -175,7 +176,7 @@ class FlexKVRadixCache(FlexKVCacheLifecycleMixin, RadixCache):
             "FLEXKV_PROFILE_STORE_STAGES", "0"
         ).strip().lower() in {"1", "true", "yes", "on"}
         # Overlap scheduling can enqueue the next forward before the previous
-        # request reaches cache_finished_req(). A synchronous GPU->CPU slot
+        # request reaches its final checkpoint(). A synchronous GPU->CPU slot
         # mapping then waits behind that forward and delays the completed
         # response. Use the optimized path whenever the connector can preserve
         # the topology's slot-mapping semantics.
@@ -259,20 +260,16 @@ class FlexKVRadixCache(FlexKVCacheLifecycleMixin, RadixCache):
         if len(key) == 0:
             return base_res
 
-        device_value: torch.Tensor = base_res.device_indices
         last_node: TreeNode = base_res.last_device_node
 
         if params.req is None:
             return base_res
-        return self._match_host_prefix(
-            key, base_res, device_value, last_node, params.req
-        )
+        return self._match_host_prefix(key, base_res, last_node, params.req)
 
     def _match_host_prefix(
         self,
         key: RadixKey,
         base_res: MatchResult,
-        device_value: torch.Tensor,
         last_node: TreeNode,
         req: Req,
     ) -> MatchResult:
@@ -284,7 +281,7 @@ class FlexKVRadixCache(FlexKVCacheLifecycleMixin, RadixCache):
         if namespace_kwargs is None:
             return base_res
         token_ids = key.raw_token_ids()
-        device_len = int(device_value.numel())
+        device_len = base_res.device_prefix_len
         if device_len >= len(token_ids):
             return base_res
 
@@ -318,7 +315,7 @@ class FlexKVRadixCache(FlexKVCacheLifecycleMixin, RadixCache):
             value_numel=device_len,
         )
         return MatchResult(
-            device_indices=device_value,
+            device_prefix_len=device_len,
             last_device_node=last_node,
             last_host_node=last_node,
             best_match_node=last_node,
@@ -345,7 +342,7 @@ class FlexKVRadixCache(FlexKVCacheLifecycleMixin, RadixCache):
             return False
         if req.host_hit_length <= 0:
             return False
-        if req.mamba_pool_idx is not None:
+        if req.kv.holds_mamba:
             return False
         marker = self._load_markers.get(_request_key(req.cache_request_handle))
         if marker is None:
@@ -369,9 +366,10 @@ class FlexKVRadixCache(FlexKVCacheLifecycleMixin, RadixCache):
     def init_load_back(  # type: ignore[override]
         self,
         params: InitLoadBackParams,
-    ) -> Tuple[torch.Tensor, Optional[TreeNode]]:
-        """MP RETRIEVE. Allocates uncached slots and fires the FlexKV
-        load; inserts the resulting TreeNode."""
+    ) -> Tuple[int, Optional[TreeNode]]:
+        """Allocate uncached slots and fire the FlexKV load. MP RETRIEVE inserts
+        the resulting TreeNode; an IP (layerwise) restore stays request-owned
+        until the request's checkpoint inserts it."""
         req = params.req
         if self.has_uncommitted_restore(req):
             raise RuntimeError(
@@ -386,10 +384,7 @@ class FlexKVRadixCache(FlexKVCacheLifecycleMixin, RadixCache):
             self.flexkv_connector.release_pending(
                 _request_key(req.cache_request_handle)
             )
-            return (
-                torch.empty((0,), dtype=torch.int64, device=self.device),
-                last_node,
-            )
+            return 0, last_node
 
         request_owned_req = req if self._mode is FlexKVMode.IP else None
         load_fn = (
@@ -423,15 +418,27 @@ class FlexKVRadixCache(FlexKVCacheLifecycleMixin, RadixCache):
             self.flexkv_connector.release_pending(
                 _request_key(req.cache_request_handle)
             )
-            return (
-                torch.empty((0,), dtype=torch.int64, device=self.device),
-                last_node,
-            )
-        if result[0].numel() < params.host_hit_length:
+            return 0, last_node
+        fetched_slots, new_node = result
+        if fetched_slots.numel() < params.host_hit_length:
             # A partial MP result is already tree-owned. Leave it cached, but
             # report a miss so admission can budget recomputation atomically.
-            return torch.empty((0,), dtype=torch.int64, device=self.device), last_node
-        return result
+            return 0, last_node
+        return int(fetched_slots.numel()), new_node
+
+    def load_back_is_cache_owned(self) -> bool:
+        # IP restores stay request-owned until the request's checkpoint.
+        return self._mode is FlexKVMode.MP
+
+    def prefix_device_indices(self, req: Req) -> torch.Tensor:
+        lease = self._validate_restore_lease(req)
+        if lease is None:
+            return super().prefix_device_indices(req)
+        # The restored tail is not in the tree yet; it follows the matched path.
+        matched = req.prefix_len - len(lease.device_indices)
+        path = self.path_device_indices(req.last_node)
+        assert len(path) >= matched, (req.rid, len(path), matched)
+        return torch.cat([path[:matched], lease.device_indices])
 
     def _allocate_and_load(
         self,
@@ -462,8 +469,10 @@ class FlexKVRadixCache(FlexKVCacheLifecycleMixin, RadixCache):
         uncached_len = target_end - value_numel
         target_key = key[:target_end]
         refreshed = super().match_prefix(MatchPrefixParams(key=target_key))
-        refreshed_indices = refreshed.device_indices
-        refreshed_len = int(refreshed_indices.numel())
+        refreshed_len = refreshed.device_prefix_len
+        refreshed_indices = self.path_device_indices(refreshed.last_device_node)[
+            :refreshed_len
+        ]
 
         if refreshed_len < value_numel:
             self.flexkv_connector.release_pending(tracking_rid)
@@ -511,10 +520,13 @@ class FlexKVRadixCache(FlexKVCacheLifecycleMixin, RadixCache):
         else:
             last_node = refreshed.last_device_node
 
-        # Evict to make room when needed.
-        if self.token_to_kv_pool_allocator.available_size() < uncached_len:
+        allocator = self.token_to_kv_pool_allocator
+        if shares_memory(allocator):
+            # The allocation takes these tokens in every sub-pool, as a decode does.
+            evict_to_free_tokens(self, allocator, uncached_len)
+        elif allocator.available_size() < uncached_len:
             self.evict(EvictParams(num_tokens=uncached_len))
-        token_slots = self.token_to_kv_pool_allocator.alloc(uncached_len)
+        token_slots = allocator.alloc(uncached_len)
         if token_slots is None:
             # The reused prefix stays tree-owned. Return None so init_load_back
             # releases the held task a refreshed lookup may have re-stashed.
@@ -562,13 +574,12 @@ class FlexKVRadixCache(FlexKVCacheLifecycleMixin, RadixCache):
                 prefix_key = self._restore_prefix_key(key, value_numel + num_retrieved)
                 self._restoring_host_prefixes[prefix_key] = tracking_rid
                 self._restore_prefix_by_rid[tracking_rid] = prefix_key
-            # Normal request completion inserts these slots into the radix tree.
+            # The request's checkpoint inserts these slots into the radix tree.
             # Until then they have exactly one owner: the request cleanup path.
-            request_owned_req.cache_protected_len = value_numel
+            request_owned_req.kv.protect_prefix(value_numel)
             request_owned_req._flexkv_uncached_restore = True
-            # Preserve the tree-owned boundary so
-            # cache_finished_req/cache_unfinished_req can free duplicate restores
-            # when several concurrent requests load the same host prefix.
+            # Preserve the tree-owned boundary so checkpoint can free duplicate
+            # restores when several concurrent requests load the same host prefix.
             request_owned_req._flexkv_restore_tree_owned_len = value_numel
             # The lease covers only fresh slots; the reused prefix is tree-owned.
             if reused_indices.numel() > 0:
@@ -600,51 +611,56 @@ class FlexKVRadixCache(FlexKVCacheLifecycleMixin, RadixCache):
         return fetched_slots, new_node
 
     # ------------------------------------------------------------------
-    # IP-mode restore ownership
+    # checkpoint (STORE)
     # ------------------------------------------------------------------
 
-    # ------------------------------------------------------------------
-    # cache_finished_req (STORE)
-    # ------------------------------------------------------------------
-
-    def cache_finished_req(  # type: ignore[override]
-        self, req: Req, is_insert: bool = True, *, kv_len_to_handle: int
-    ) -> None:
-        """Base cache_finished_req then fire an async FlexKV store."""
-        self._validate_restore_lease(req)
-        if getattr(req, "_flexkv_uncached_restore", False):
-            # Restored IP/layerwise slots are request-owned until this insertion.
-            # SchedulePolicy temporarily counts them as protected, so restore the
-            # pre-load tree-owned boundary before RadixCache handles duplicates.
-            req.cache_protected_len = getattr(
-                req, "_flexkv_restore_tree_owned_len", req.cache_protected_len
-            )
-        super().cache_finished_req(req, is_insert=is_insert, kv_len_to_handle=kv_len_to_handle)
+    def _settle_restore(self, req: Req) -> None:
         self._commit_restore(req)
-        self._release_load_marker(req.cache_request_handle)
         # Late cleanup of an aborted Req must not release a new producer
         # that reused its rid while the old allocation was retained.
         if not self.has_uncommitted_restore(req):
             self._release_restore_prefix(_request_key(req.cache_request_handle))
         if hasattr(req, "_flexkv_restore_tree_owned_len"):
             del req._flexkv_restore_tree_owned_len
-        namespace_kwargs = (
-            _namespace_kwargs(self.flexkv_connector, req.extra_key, req.cache_salt)
-            if is_insert
-            else None
+
+    def on_release(self, req: Req, *, checkpointed: bool) -> None:
+        # free_kv_row has already returned the restored slots no checkpoint
+        # inserted; the lease only has to be forgotten here.
+        super().on_release(req, checkpointed=checkpointed)
+        self._settle_restore(req)
+        self._release_load_marker(req.cache_request_handle)
+
+    def checkpoint(self, req: Req, *, up_to: int) -> None:  # type: ignore[override]
+        """Base checkpoint; a finished request also fires an async FlexKV store."""
+        self._validate_restore_lease(req)
+        if getattr(req, "_flexkv_uncached_restore", False):
+            # Restored IP/layerwise slots are request-owned until this insertion.
+            # Keep the pre-load tree-owned boundary so RadixCache frees duplicates.
+            req.kv.protect_prefix(
+                getattr(
+                    req, "_flexkv_restore_tree_owned_len", req.kv.cache_protected_len
+                )
+            )
+        super().checkpoint(req, up_to=up_to)
+        self._settle_restore(req)
+        if not req.finished():
+            return
+        self._release_load_marker(req.cache_request_handle)
+        namespace_kwargs = _namespace_kwargs(
+            self.flexkv_connector, req.extra_key, req.cache_salt
         )
         if namespace_kwargs is None:
             return
 
-        token_ids = (req.origin_input_ids + req.output_ids)[:kv_len_to_handle]
+        token_ids = req.full_untruncated_fill_ids[:up_to]
         if not token_ids:
             return
         # Anchor on the new last_device_node so FlexKV's lock matches
         # the node we'll later unlock when the store completes.  Read the KV
         # slots back from the radix result, not from req_to_token: the base
-        # cache_finished_req has already transferred ownership to the radix
-        # tree, and the request row may be cleared/reused before an async
-        # FlexKV store consumes it.
+        # checkpoint has already transferred ownership to the radix tree, and
+        # the request row may be released/reused before an async FlexKV store
+        # consumes it.
         match_result = super().match_prefix(
             MatchPrefixParams(
                 key=RadixKey(
@@ -657,7 +673,9 @@ class FlexKVRadixCache(FlexKVCacheLifecycleMixin, RadixCache):
         new_last_node = match_result.last_device_node
         if new_last_node is None:
             return
-        kv_indices = match_result.device_indices
+        kv_indices = self.path_device_indices(new_last_node)[
+            : match_result.device_prefix_len
+        ]
         if kv_indices.numel() != len(token_ids):
             logger.warning(
                 "[FlexKV] store prefix length aligned from %d to %d tokens for rid=%s",
@@ -846,23 +864,6 @@ class FlexKVRadixCache(FlexKVCacheLifecycleMixin, RadixCache):
                     raise
             self._launch_ready_store_copies()
 
-    def cache_unfinished_req(  # type: ignore[override]
-        self, req: Req, chunked=False
-    ) -> None:
-        self._validate_restore_lease(req)
-        if getattr(req, "_flexkv_uncached_restore", False):
-            req.cache_protected_len = getattr(
-                req, "_flexkv_restore_tree_owned_len", req.cache_protected_len
-            )
-        super().cache_unfinished_req(req, chunked=chunked)
-        self._commit_restore(req)
-        # Late cleanup of an aborted Req must not release a new producer
-        # that reused its rid while the old allocation was retained.
-        if not self.has_uncommitted_restore(req):
-            self._release_restore_prefix(_request_key(req.cache_request_handle))
-        if hasattr(req, "_flexkv_restore_tree_owned_len"):
-            del req._flexkv_restore_tree_owned_len
-
     # ------------------------------------------------------------------
     # evict + completion draining
     # ------------------------------------------------------------------
@@ -893,6 +894,14 @@ class FlexKVRadixCache(FlexKVCacheLifecycleMixin, RadixCache):
         self.flexkv_connector.drain_launched_loads()
         self._launch_pending_stores()
 
+    def transfers_in_flight(self) -> bool:
+        # A store pins its source node until the connector reports completion.
+        return bool(
+            self._inflight_store_nodes
+            or self._pending_store_launches
+            or self._pending_store_copies
+        )
+
     def _drain_completed_stores(self) -> None:
         completed_rids = self.flexkv_connector.check_completed_stores()
         if not completed_rids:
@@ -907,21 +916,21 @@ class FlexKVRadixCache(FlexKVCacheLifecycleMixin, RadixCache):
     # Optional pass-throughs used by the scheduler
     # ------------------------------------------------------------------
 
-    def release_aborted_request(self, handle: CacheRequestHandle) -> None:
+    def _abandon_attempt(self, handle: CacheRequestHandle) -> None:
         """Release admission tracking without polling launched transfers."""
         rid = _request_key(handle)
         # Stop waiting for an aborted producer. Its allocation remains
         # tracked separately while waiters allocate their own slots.
         self._release_restore_prefix(rid)
         self._load_markers.pop(rid, None)
-        # Queue-limit/timeout aborts can finish without cache_finished_req.
+        # Queue-limit/timeout aborts can finish without a checkpoint/release.
         # Remove the scheduling guard, but keep a separate allocation ledger:
         # dropping the only slot record would leak such pre-admission restores.
         lease = self._restore_leases.pop(rid, None)
         if lease is not None:
             self._aborted_restore_leases[lease.generation] = lease
         # Preserve request cleanup flags/boundaries. Scheduled requests still
-        # release through cache_finished_req; orphaned allocations await an idle
+        # release through release_kv_cache; orphaned allocations await an idle
         # flush, whose connector reset fences H2D before freeing them.
         with self._node_lock:
             pending = self._pending_store_launches.pop(rid, None)

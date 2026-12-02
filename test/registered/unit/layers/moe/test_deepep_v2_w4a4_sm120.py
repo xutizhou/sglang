@@ -15,6 +15,15 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.fixture
+def stated_tp_group():
+    """Provide a TP-group placeholder for kernels with mocked symmetric memory."""
+    from sglang.srt.runtime_context import get_parallel
+
+    with get_parallel().override(tp_group=None):
+        yield
+
+
 def _quantize_expert_weights(weight: torch.Tensor):
     from deep_gemm.utils import per_token_cast_to_fp4
 
@@ -28,7 +37,7 @@ def _quantize_expert_weights(weight: torch.Tensor):
     return values, scales
 
 
-def test_deepep_v2_prefill_uses_g1_and_g2_w4a4(monkeypatch) -> None:
+def test_deepep_v2_prefill_uses_g1_and_g2_w4a4(monkeypatch, stated_tp_group) -> None:
     monkeypatch.setenv("SGLANG_DEEPGEMM_G1_W4A4", "1")
     monkeypatch.setenv("SGLANG_DEEPGEMM_G2_W4A4", "1")
 
@@ -49,7 +58,6 @@ def test_deepep_v2_prefill_uses_g1_and_g2_w4a4(monkeypatch) -> None:
         DeepEPv2DispatchOutput,
     )
 
-    monkeypatch.setattr(runner_module, "get_tp_group", lambda: None)
     monkeypatch.setattr(runner_module, "is_allocation_symmetric", lambda: False)
 
     torch.manual_seed(20260902)
@@ -114,19 +122,12 @@ def test_deepep_v2_prefill_uses_g1_and_g2_w4a4(monkeypatch) -> None:
         swiglu_limit=10.0,
     )
     dispatch_output = DeepEPv2DispatchOutput(
-        fp8_values,
-        fp8_scales,
-        topk_ids,
-        topk_weights,
-        counts.tolist(),
-        psum,
-        False,
-        True,
-        False,
-        0,
-        0,
-        0,
-        128,
+        hidden_states=fp8_values,
+        hidden_states_scale=fp8_scales,
+        topk_ids=topk_ids,
+        topk_weights=topk_weights,
+        psum_num_recv_tokens_per_expert=psum,
+        expert_alignment=128,
     )
 
     state = {}
@@ -194,19 +195,17 @@ def test_deepep_v2_expanded_decode_keeps_w4a8_activations(monkeypatch) -> None:
     )
     psum = torch.tensor([3, 128, 133, 257], device="cuda", dtype=torch.int32)
     dispatch_output = DeepEPv2DispatchOutput(
-        expanded,
-        scales,
-        None,
-        torch.ones(total_expanded, device="cuda", dtype=torch.float32),
-        [],
-        psum,
-        True,
-        False,
-        True,
-        4,
-        max_m,
-        total_expanded,
-        alignment,
+        hidden_states=expanded,
+        hidden_states_scale=scales,
+        topk_ids=None,
+        topk_weights=torch.ones(total_expanded, device="cuda", dtype=torch.float32),
+        psum_num_recv_tokens_per_expert=psum,
+        is_expanded=True,
+        use_masked_gemm=True,
+        expected_m=4,
+        masked_max_m=max_m,
+        total_expanded=total_expanded,
+        expert_alignment=alignment,
     )
     empty_weight = torch.empty((local_experts, 0, 0), device="cuda", dtype=torch.int8)
     quant_info = DeepGemmMoeQuantInfo(

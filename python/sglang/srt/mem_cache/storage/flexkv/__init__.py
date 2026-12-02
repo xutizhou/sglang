@@ -88,13 +88,16 @@ def _flexkv_factory(ctx):
     # fall back to 0 for single-rank dims.
     pp_rank = pp_group.rank_in_group if pp_group is not None else 0
     attn_cp_rank = attn_cp_group.rank_in_group if attn_cp_group is not None else 0
-    # TpModelWorker no longer carries a ParallelState; ranks are published to
-    # the runtime context before the tree cache is built.
+    # Ranks are published to the runtime context before the tree cache is
+    # built. Each attention-DP rank is its own FlexKV client.
     parallel_state = get_parallel()
-    if server_args.enable_dp_attention:
-        dp_rank = getattr(parallel_state, "attn_dp_rank", 0)
-    else:
-        dp_rank = getattr(parallel_state, "dp_rank", 0) or 0
+    try:
+        if parallel_state.attn_dp_size > 1:
+            dp_rank = parallel_state.attn_dp_rank
+        else:
+            dp_rank = parallel_state.dp_rank or 0
+    except (RuntimeError, AssertionError, AttributeError):
+        dp_rank = 0
 
     common_kwargs = dict(
         params=ctx.params,
@@ -111,14 +114,14 @@ def _flexkv_factory(ctx):
     )
 
     if ctx.is_hybrid_swa:
+        from sglang.srt.mem_cache.registry import create_unified_radix_cache
         from sglang.srt.mem_cache.storage.flexkv.flexkv_hybrid_radix_cache import (
             FlexKVHybridRadixCache,
         )
-        from sglang.srt.mem_cache.unified_cache.components import ComponentType
-        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
-        ctx.params.tree_components = (ComponentType.FULL, ComponentType.SWA)
-        inner_cache = UnifiedRadixCache(ctx.params)
+        # The default unified tree for the pool's slots; HiCache is rejected
+        # above and no external linker is configured with FlexKV.
+        inner_cache = create_unified_radix_cache(ctx)
         return FlexKVHybridRadixCache(
             inner_cache=inner_cache,
             **common_kwargs,

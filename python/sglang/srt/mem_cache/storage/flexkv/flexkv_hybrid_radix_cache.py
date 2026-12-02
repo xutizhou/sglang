@@ -31,6 +31,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
     MatchResult,
 )
+from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage.flexkv.flexkv_cache_lifecycle import (
     FlexKVCacheLifecycleMixin,
@@ -65,8 +66,10 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
     """Compose FlexKV I/O with an existing hybrid radix implementation.
 
     The inner cache remains the sole owner of radix/SWA bookkeeping. FlexKV
-    only restores request-owned slots; the normal cache_finished_req path then
-    inserts those slots with the same component semantics as fresh prefill.
+    only restores request-owned slots (``load_back_is_cache_owned`` is False);
+    the request's ``checkpoint`` then inserts those slots with the same
+    component semantics as fresh prefill, and ``release_kv_cache`` frees the
+    ones it does not insert.
     """
 
     # FlexKV mounts one SWA slot per radix node, so a turn contributes a single
@@ -180,7 +183,7 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
         if namespace_kwargs is None:
             return result
         token_ids = key.raw_token_ids()
-        device_length = int(result.device_indices.numel())
+        device_length = result.device_prefix_len
         if not token_ids or device_length >= len(token_ids):
             return result
 
@@ -206,7 +209,7 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
             cache_protected_len=device_length,
         )
 
-    def init_load_back(self, params: InitLoadBackParams) -> tuple[torch.Tensor, Any]:
+    def init_load_back(self, params: InitLoadBackParams) -> tuple[int, Any]:
         req = params.req
         if _request_key(req.cache_request_handle) in self._restore_leases:
             raise RuntimeError(
@@ -218,14 +221,14 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
             self.flexkv_connector.release_pending(
                 _request_key(req.cache_request_handle)
             )
-            return self._empty_indices(), req.last_node
+            return 0, req.last_node
 
         device_indices = self._alloc_restore_slots(req, params.host_hit_length)
         if device_indices is None:
             self.flexkv_connector.release_pending(
                 _request_key(req.cache_request_handle)
             )
-            return self._empty_indices(), req.last_node
+            return 0, req.last_node
 
         # Register ownership before launching the connector. If launch raises,
         # its write status may be unknown; reset must drain the connector before
@@ -258,7 +261,7 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
                 )
             self.token_to_kv_pool_allocator.free(lease.device_indices)
             self._commit_restore(req)
-            return self._empty_indices(), req.last_node
+            return 0, req.last_node
 
         if (
             self.supports_swa()
@@ -266,16 +269,39 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
             and hasattr(self.token_to_kv_pool_allocator, "alloc_extend_swa_tail")
             and device_indices.numel() > 0
         ):
-            restored_end = int(req.prefix_indices.numel() + device_indices.numel())
+            restored_end = req.prefix_len + int(device_indices.numel())
             swa_tail_length = min(self.page_size, int(device_indices.numel()))
-            req._flexkv_swa_evicted_seqlen = restored_end - swa_tail_length
+            # Only the restored tail has SWA slots. Move the window cursors past
+            # the rest now, as a linker load does, so a release before any
+            # checkpoint frees no SWA it never allocated and the checkpoint
+            # inserts that range as a tombstone.
+            for name, _ in self._inner_cache.window_sub_pools():
+                req.kv.set_evicted_seqlen(
+                    name,
+                    max(req.kv.get_evicted_seqlen(name), restored_end - swa_tail_length),
+                )
 
-        # The restored tail is request-owned until the normal cache completion
-        # path inserts it. Preserve the pre-restore protection boundary so the
-        # inner cache can deduplicate or free every restored slot correctly.
-        req.cache_protected_len = marker.device_length
+        # The restored tail is request-owned until the request's checkpoint
+        # inserts it. Keep the pre-restore protection boundary (admission keeps
+        # it too: ``load_back_is_cache_owned`` is False) so the inner cache can
+        # deduplicate or free every restored slot correctly.
+        req.kv.protect_prefix(marker.device_length)
         req._flexkv_uncached_restore = True
-        return device_indices, req.last_node
+        return int(device_indices.numel()), req.last_node
+
+    def load_back_is_cache_owned(self) -> bool:
+        # Restored slots stay request-owned until checkpoint inserts them.
+        return False
+
+    def prefix_device_indices(self, req: Req) -> torch.Tensor:
+        lease = self._validate_restore_lease(req)
+        if lease is None:
+            return self._inner_cache.prefix_device_indices(req)
+        # The restored tail is not in the tree yet; it follows the matched path.
+        matched = req.prefix_len - len(lease.device_indices)
+        path = self._inner_cache.path_device_indices(req.last_node)
+        assert len(path) >= matched, (req.rid, len(path), matched)
+        return torch.cat([path[:matched], lease.device_indices])
 
     def _alloc_restore_slots(
         self, req: Req, host_hit_length: int
@@ -284,7 +310,7 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
         if self.page_size == 1:
             slots = allocator.alloc(host_hit_length)
         else:
-            prefix_length = int(req.prefix_indices.numel())
+            prefix_length = req.prefix_len
             sequence_length = prefix_length + host_hit_length
             prefix_lengths = torch.tensor(
                 [prefix_length], dtype=torch.int64, device=self.device
@@ -294,11 +320,7 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
                 [sequence_length], dtype=torch.int64, device=self.device
             )
             sequence_lengths_cpu = torch.tensor([sequence_length], dtype=torch.int64)
-            last_location = (
-                req.prefix_indices[-1:].to(device=self.device, dtype=torch.int64)
-                if prefix_length > 0
-                else torch.tensor([-1], dtype=torch.int64, device=self.device)
-            )
+            last_location = self._last_prefix_location(req)
             if hasattr(allocator, "alloc_extend_swa_tail") and self.supports_swa():
                 # FlexKV stores one page of SWA/state sidecars for a full-prefix hit.
                 swa_tail_length = min(self.page_size, host_hit_length)
@@ -324,16 +346,19 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
         if slots is not None:
             return slots
 
-        from sglang.srt.mem_cache.common import evict_from_tree_cache
-
-        swa_need = None
-        if self.supports_swa():
-            swa_need = (
-                host_hit_length
-                if self.page_size == 1
-                else min(self.page_size, host_hit_length)
-            )
-        evict_from_tree_cache(self, host_hit_length, swa_num_tokens=swa_need)
+        # A paged tail restore takes the whole FULL span but only the SWA tail.
+        swa_need = (
+            min(self.page_size, host_hit_length)
+            if self.page_size > 1 and hasattr(allocator, "alloc_extend_swa_tail")
+            else host_hit_length
+        )
+        window_pools = allocator.window_pool_names()
+        self._inner_cache.evict_for_alloc(
+            KVDemand(
+                full_tokens=host_hit_length,
+                window_tokens={name: swa_need for name in window_pools},
+            ).completed(window_pools)
+        )
         if self.page_size == 1:
             return allocator.alloc(host_hit_length)
         return self._alloc_restore_slots_once(req, host_hit_length)
@@ -343,7 +368,7 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
     ) -> Optional[torch.Tensor]:
         """Retry the paged allocation once after eviction."""
         allocator = self.token_to_kv_pool_allocator
-        prefix_length = int(req.prefix_indices.numel())
+        prefix_length = req.prefix_len
         sequence_length = prefix_length + host_hit_length
         prefix_lengths = torch.tensor(
             [prefix_length], dtype=torch.int64, device=self.device
@@ -353,11 +378,7 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
             [sequence_length], dtype=torch.int64, device=self.device
         )
         sequence_lengths_cpu = torch.tensor([sequence_length], dtype=torch.int64)
-        last_location = (
-            req.prefix_indices[-1:].to(device=self.device, dtype=torch.int64)
-            if prefix_length > 0
-            else torch.tensor([-1], dtype=torch.int64, device=self.device)
-        )
+        last_location = self._last_prefix_location(req)
         if hasattr(allocator, "alloc_extend_swa_tail") and self.supports_swa():
             return allocator.alloc_extend_swa_tail(
                 prefix_lengths,
@@ -377,53 +398,62 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
             host_hit_length,
         )
 
-    def cache_finished_req(self, req: Req, is_insert: bool = True, **kwargs) -> None:
-        self._validate_restore_lease(req)
-        self._apply_restore_swa_boundary(req)
-        kv_length = int(kwargs.get("kv_len_to_handle", req.kv_committed_len))
-        token_ids = (req.origin_input_ids + req.output_ids)[:kv_length]
-        self._inner_cache.cache_finished_req(req, is_insert=is_insert, **kwargs)
-        self._commit_restore(req)
-        self._release_load_marker(req.cache_request_handle)
-        if not is_insert:
-            return
+    def _last_prefix_location(self, req: Req) -> torch.Tensor:
+        if req.prefix_len > 0:
+            prefix = self._inner_cache.path_device_indices(req.last_node)
+            return prefix[req.prefix_len - 1 : req.prefix_len].to(
+                device=self.device, dtype=torch.int64
+            )
+        return torch.tensor([-1], dtype=torch.int64, device=self.device)
 
-        self._store_prefix(req, token_ids)
-
-    def cache_unfinished_req(self, req: Req, **kwargs) -> None:
+    def checkpoint(self, req: Req, *, up_to: int, **kwargs) -> None:
         self._validate_restore_lease(req)
-        self._apply_restore_swa_boundary(req)
-        chunked = kwargs.get("chunked", False)
+        finished = req.finished()
+        # A checkpoint short of the prompt end stashes a chunked prefill.
+        chunked = not finished and up_to < len(req.origin_input_ids)
         grid_tokens = self._swa_grid_tokens
         # Prefix length as of the previous chunk boundary; the inner insert
         # below advances it to this chunk's end.
         prev_protected_len = (
-            req.cache_protected_len if chunked and grid_tokens > 0 else 0
+            req.kv.cache_protected_len if chunked and grid_tokens > 0 else 0
         )
-        self._inner_cache.cache_unfinished_req(req, **kwargs)
+        token_ids = req.full_untruncated_fill_ids[:up_to]
+        self._inner_cache.checkpoint(req, up_to=up_to, **kwargs)
         self._commit_restore(req)
 
         if chunked:
             if grid_tokens > 0:
-                self._store_grid_point(req, prev_protected_len, grid_tokens)
+                self._store_grid_point(req, token_ids, prev_protected_len, grid_tokens)
             return
-        self._store_prefix(req, list(req.get_fill_ids()))
+        if finished:
+            self._release_load_marker(req.cache_request_handle)
+        self._store_prefix(req, token_ids)
+
+    def on_release(self, req: Req, *, checkpointed: bool) -> None:
+        # free_kv_row has already returned every restored slot the checkpoint
+        # did not insert, so the lease only has to be forgotten here.
+        self._inner_cache.on_release(req, checkpointed=checkpointed)
+        self._commit_restore(req)
+        self._release_load_marker(req.cache_request_handle)
 
     def _store_grid_point(
-        self, req: Req, prev_protected_len: int, grid_tokens: int
+        self,
+        req: Req,
+        token_ids: Sequence[int],
+        prev_protected_len: int,
+        grid_tokens: int,
     ) -> None:
         """Store at a chunk boundary when the prefix crosses a grid multiple.
 
         The store must follow the inner insert: only then is this chunk's SWA
-        page under ``cache_protected_len``, which ``Req.kv.swa_dead_lo`` makes a
-        floor for window eviction, so the page the D2H reads cannot be freed
-        beneath it.
+        page under ``cache_protected_len``, which ``Req.kv.window_dead_lo``
+        makes a floor for window eviction, so the page the D2H reads cannot be
+        freed beneath it.
         """
-        fill_ids = list(req.get_fill_ids())
-        aligned_length = len(fill_ids) // self.page_size * self.page_size
+        aligned_length = len(token_ids) // self.page_size * self.page_size
         if aligned_length // grid_tokens == prev_protected_len // grid_tokens:
             return
-        self._store_prefix(req, fill_ids)
+        self._store_prefix(req, token_ids)
 
     def _store_prefix(self, req: Req, token_ids: Sequence[int]) -> None:
         """Store a page-aligned prefix and its exact SWA/state snapshot."""
@@ -439,14 +469,16 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
         key = RadixKey(
             array("q", token_ids),
             req.extra_key,
-            is_bigram=bool(getattr(self._inner_cache, "is_eagle", False)),
+            is_bigram=self._inner_cache.tree_core.is_eagle,
             cache_salt=req.cache_salt,
         )
         match = self._inner_cache.match_prefix(MatchPrefixParams(key=key))
         node = match.last_device_node
-        indices = match.device_indices
-        if self._inner_cache.is_root(node) or indices.numel() == 0:
+        if self._inner_cache.is_root(node) or match.device_prefix_len == 0:
             return
+        indices = self._inner_cache.path_device_indices(node)[
+            : match.device_prefix_len
+        ]
         if indices.numel() < len(token_ids):
             token_ids = token_ids[: indices.numel()]
         if not token_ids or len(token_ids) != indices.numel():
@@ -517,24 +549,18 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
             return nullcontext()
         return torch.profiler.record_function(name)
 
-    @staticmethod
-    def _apply_restore_swa_boundary(req: Req) -> None:
-        boundary = getattr(req, "_flexkv_swa_evicted_seqlen", None)
-        if boundary is None or req.kv is None:
-            return
-        req.kv.swa_evicted_seqlen = max(req.kv.swa_evicted_seqlen, boundary)
-        del req._flexkv_swa_evicted_seqlen
-
-    def evict(self, params: EvictParams) -> EvictResult:
-        # Local memory pressure can make eviction asymmetric across TP/CP
-        # ranks. Do not poll FlexKV here: completion uses a cross-rank scatter
-        # and belongs to the synchronized scheduler hook below. The inner
-        # cache cannot evict active store nodes because their lock refs remain.
-        return self._inner_cache.evict(params)
+    # Local memory pressure can make eviction asymmetric across TP/CP ranks, so
+    # evict (forwarded to the inner cache) never polls FlexKV: completion uses
+    # a cross-rank scatter and belongs to the synchronized hook below. The
+    # inner cache cannot evict active store nodes because their lock refs remain.
 
     def check_hicache_events(self) -> None:
         self._drain_completed_stores()
         self.flexkv_connector.drain_launched_loads()
+
+    def transfers_in_flight(self) -> bool:
+        # A store pins its source node until the connector reports completion.
+        return bool(self._inflight_store_nodes) or self._inner_cache.transfers_in_flight()
 
     def _drain_completed_stores(self) -> None:
         completed = self.flexkv_connector.check_completed_stores()
@@ -547,132 +573,31 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
                     node, dec_params = tracked
                     self._inner_cache.dec_lock_ref(node, dec_params)
 
-    def release_aborted_request(self, handle: CacheRequestHandle) -> None:
+    def _abandon_attempt(self, handle: CacheRequestHandle) -> None:
+        self._inner_cache._abandon_attempt(handle)
         rid = _request_key(handle)
         self._load_markers.pop(rid, None)
         self.flexkv_connector.release_pending(rid)
         self.flexkv_connector.cancel_prefetch(rid)
-        # Queue-limit/timeout aborts can finish without cache_finished_req.
+        # Queue-limit/timeout aborts can finish without a checkpoint/release.
         # Remove the scheduling guard, but keep a separate allocation ledger:
         # dropping the only slot record would leak such pre-admission restores.
         lease = self._restore_leases.pop(rid, None)
         if lease is not None:
             self._aborted_restore_leases[lease.generation] = lease
         # Preserve request cleanup flags/boundaries. Scheduled requests still
-        # release through cache_finished_req; orphaned allocations await an idle
+        # release through release_kv_cache; orphaned allocations await an idle
         # flush, whose connector reset fences H2D before freeing them.
+
+    # Abstract on BasePrefixCache, so defined here rather than forwarded below.
+    def evict(self, params: EvictParams) -> EvictResult:
+        return self._inner_cache.evict(params)
 
     def inc_lock_ref(self, node: Any) -> IncLockRefResult:
         return self._inner_cache.inc_lock_ref(node)
 
     def dec_lock_ref(self, node: Any, params: Optional[DecLockRefParams] = None) -> Any:
         return self._inner_cache.dec_lock_ref(node, params)
-
-    def resolve_node_handle(self, node_handle):
-        return self._inner_cache.resolve_node_handle(node_handle)
-
-    def root_node_handle(self, extra_key: Optional[str] = None):
-        return self._inner_cache.root_node_handle(extra_key)
-
-    def is_root(self, node):
-        return self._inner_cache.is_root(node)
-
-    def swa_retain_floor(self, req):
-        return self._inner_cache.swa_retain_floor(req)
-
-    def is_backuped(self, node):
-        return self._inner_cache.is_backuped(node)
-
-    def get_last_hash_value(self, node):
-        return self._inner_cache.get_last_hash_value(node)
-
-    def get_prefix_hash_values(self, node):
-        return self._inner_cache.get_prefix_hash_values(node)
-
-    def supports_swa(self) -> bool:
-        return self._inner_cache.supports_swa()
-
-    def supports_mamba(self) -> bool:
-        return self._inner_cache.supports_mamba()
-
-    def supports_fast_match_prefix(self) -> bool:
-        return self._inner_cache.supports_fast_match_prefix()
-
-    # BasePrefixCache provides default implementations for these methods, so
-    # __getattr__ cannot forward them. Delegate them explicitly; otherwise the
-    # scheduler sees zero evictable/protected tokens and reports the inner
-    # UnifiedRadixCache's live pages as a pool leak.
-    def evictable_size(self) -> int:
-        return self._inner_cache.evictable_size()
-
-    def full_evictable_size(self) -> int:
-        return self._inner_cache.full_evictable_size()
-
-    def swa_evictable_size(self) -> int:
-        return self._inner_cache.swa_evictable_size()
-
-    def protected_size(self) -> int:
-        return self._inner_cache.protected_size()
-
-    def full_protected_size(self) -> int:
-        return self._inner_cache.full_protected_size()
-
-    def swa_protected_size(self) -> int:
-        return self._inner_cache.swa_protected_size()
-
-    def total_size(self) -> int:
-        return self._inner_cache.total_size()
-
-    def pretty_print(self) -> None:
-        return self._inner_cache.pretty_print()
-
-    def ready_to_load_host_cache(self) -> Any:
-        return self._inner_cache.ready_to_load_host_cache()
-
-    def take_events(self) -> list[Any]:
-        return self._inner_cache.take_events()
-
-    def swa_reprefill_tail_tokens(self) -> int:
-        return self._inner_cache.swa_reprefill_tail_tokens()
-
-    def supports_streaming_session(self) -> bool:
-        return self._inner_cache.supports_streaming_session()
-
-    def release_session(self, session_id: str) -> None:
-        self._inner_cache.release_session(session_id)
-
-    def release_radix_session(self, session_id: str) -> None:
-        self._inner_cache.release_radix_session(session_id)
-
-    def session_held_tokens(self, active_pool_idxs: Optional[set] = None) -> int:
-        return self._inner_cache.session_held_tokens(active_pool_idxs)
-
-    def session_held_full_tokens(self, active_pool_idxs: Optional[set] = None) -> int:
-        return self._inner_cache.session_held_full_tokens(active_pool_idxs)
-
-    def session_held_swa_tokens(self, active_pool_idxs: Optional[set] = None) -> int:
-        return self._inner_cache.session_held_swa_tokens(active_pool_idxs)
-
-    def session_held_req_count(self, active_pool_idxs: Optional[set] = None) -> int:
-        return self._inner_cache.session_held_req_count(active_pool_idxs)
-
-    def session_held_mamba_slots(self, active_pool_idxs: Optional[set] = None) -> int:
-        return self._inner_cache.session_held_mamba_slots(active_pool_idxs)
-
-    def is_chunk_cache(self) -> bool:
-        return self._inner_cache.is_chunk_cache()
-
-    def is_tree_cache(self) -> bool:
-        return self._inner_cache.is_tree_cache()
-
-    def available_and_evictable_str(self) -> str:
-        return self._inner_cache.available_and_evictable_str()
-
-    def init_metrics_collector(self) -> None:
-        self._inner_cache.init_metrics_collector()
-
-    def _empty_indices(self) -> torch.Tensor:
-        return torch.empty((0,), dtype=torch.int64, device=self.device)
 
     def __getattr__(self, name: str) -> Any:
         if name.startswith("__"):
@@ -681,3 +606,27 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
         if inner is None:
             raise AttributeError(name)
         return getattr(inner, name)
+
+
+def _forward_to_inner_cache(name: str):
+    def forward(self, *args, **kwargs):
+        return getattr(self._inner_cache, name)(*args, **kwargs)
+
+    forward.__name__ = name
+    return forward
+
+
+# BasePrefixCache defines defaults for these, so __getattr__ never forwards
+# them; otherwise the scheduler would see the defaults (no window sub-pools,
+# zero evictable/protected tokens, no locks) instead of the inner cache. Every
+# one this adapter or its mixin does not override goes to the inner cache.
+# ``finish`` stays: it routes an abort through this adapter's _abandon_attempt.
+for _name, _attr in list(vars(BasePrefixCache).items()):
+    if (
+        callable(_attr)
+        and not _name.startswith("__")
+        and _name != "finish"
+        and getattr(FlexKVHybridRadixCache, _name) is _attr
+    ):
+        setattr(FlexKVHybridRadixCache, _name, _forward_to_inner_cache(_name))
+del _name, _attr

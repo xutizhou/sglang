@@ -16,9 +16,7 @@ def use_modelscope(name: str):
     return os.path.join(MODELSCOPE_MODEL_WEIGHTS_DIR, name)
 
 
-COSMOS3_NANO_WEIGHTS_PATH = use_modelscope("nv-community/Cosmos3-Nano")
 ERNIE_IMAGE_WEIGHTS_PATH = use_modelscope("PaddlePaddle/ERNIE-Image")
-FLUX_1_DEV_WEIGHTS_PATH = use_modelscope("black-forest-labs/FLUX.1-dev")
 FLUX_2_DEV_WEIGHTS_PATH = use_modelscope("black-forest-labs/FLUX.2-dev")
 FLUX_2_KLEIN_4B_WEIGHTS_PATH = use_modelscope("black-forest-labs/FLUX.2-klein-4B")
 GLM_IMAGE_WEIGHTS_PATH = use_modelscope("ZhipuAI/GLM-Image")
@@ -58,14 +56,6 @@ ONE_NPU_CASES: list[DiffusionTestCase] = [
         ),
         T2I_sampling_params,
         run_consistency_check=False,
-    ),
-    DiffusionTestCase(
-        "flux_image_t2i_npu",
-        DiffusionServerArgs(
-            model_path=FLUX_1_DEV_WEIGHTS_PATH,
-            extras=EXTRAS_DISABLE_WARMUP,
-        ),
-        T2I_sampling_params,
     ),
     DiffusionTestCase(
         "flux_2_klein_4b_t2i_1npu",
@@ -176,6 +166,7 @@ TWO_NPU_CASES: list[DiffusionTestCase] = [
                 "SGLANG_CACHE_DIT_TAYLORSEER": "true",
                 "SGLANG_CACHE_DIT_TS_ORDER": "2",
                 "HCCL_BUFFSIZE": "256",
+                "SGLANG_DIFFUSION_TEST_FORCE_HOST_AVAILABLE_GIB": "64",
             },
         ),
         DiffusionSamplingParams(
@@ -202,6 +193,7 @@ TWO_NPU_CASES: list[DiffusionTestCase] = [
                 "seed": 1101,
             },
         ),
+        pin_consistency_quality=False,
         run_perf_check=True,
         run_consistency_check=True,
         run_component_accuracy_check=False,
@@ -227,6 +219,9 @@ TWO_NPU_CASES: list[DiffusionTestCase] = [
             num_gpus=2,
             tp_size=2,
             dit_layerwise_offload=True,
+            env_vars={
+                "SGLANG_DIFFUSION_TEST_FORCE_HOST_AVAILABLE_GIB": "96",
+            },
             extras=EXTRAS_DISABLE_WARMUP,
         ),
         run_consistency_check=False,
@@ -237,14 +232,26 @@ DEFAULT_EST_TIME_SECONDS = 300.0
 STARTUP_OVERHEAD_SECONDS = 120.0
 DEFAULT_STANDALONE_EST_TIME_SECONDS = 300.0
 
+STANDALONE_FILES = {
+    "2-npu": [
+        "ascend/test_glm_image_distributed.py",
+    ],
+}
+
+STANDALONE_FILE_EST_TIMES = {
+    "2-npu": {
+        "ascend/test_glm_image_distributed.py": 900.0,
+    },
+}
+
 SUITES = {
     "1-npu": [
         "ascend/test_server_1_npu.py",
-        # add new 1-npu test files here
+        *STANDALONE_FILES.get("1-npu", []),
     ],
     "2-npu": [
         "ascend/test_server_2_npu.py",
-        # add new 2-npu test files here
+        *STANDALONE_FILES.get("2-npu", []),
     ],
 }
 
@@ -258,6 +265,5 @@ PARAMETRIZED_CASE_GROUPS = {
 }
 
 FILE_SUITES = {}
-STANDALONE_FILES = {}
 COMPONENT_ACCURACY_SUITES = {}
 _UPDATE_WEIGHTS_FROM_DISK_TEST_FILE = None

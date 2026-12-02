@@ -3,7 +3,9 @@ from __future__ import annotations
 import pytest
 import torch
 
-from sglang.kernels.ops.attention.dsv4 import silu_and_mul_contig_post_quant
+from sglang.kernels.ops.activation.silu_and_mul_clamp import (
+    silu_and_mul_contig_post_quant,
+)
 from sglang.kernels.ops.quantization.fp8_kernel import (
     create_per_token_group_quant_fp8_output_scale,
     sglang_per_token_group_quant_fp8,
@@ -93,9 +95,9 @@ def test_matches_unfused_reference(m: int, swiglu_limit: float | None, ue8m0: bo
         exact = torch.nn.functional.silu(gate.float()) * up.float()
         fused_err = (dequant(out, out_scale) - exact).abs().max().item()
         unfused_err = (dequant(ref_q, ref_s) - exact).abs().max().item()
-        assert (
-            fused_err < unfused_err * 1.5 + 1e-3
-        ), f"fused dequant err {fused_err:.4f} vs unfused {unfused_err:.4f}"
+        assert fused_err < unfused_err * 1.5 + 1e-3, (
+            f"fused dequant err {fused_err:.4f} vs unfused {unfused_err:.4f}"
+        )
 
 
 def test_swizzled_layout_differs_from_standard():

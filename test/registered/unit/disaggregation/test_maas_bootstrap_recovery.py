@@ -124,7 +124,9 @@ class DeliveryTest(unittest.IsolatedAsyncioTestCase):
                 AcknowledgedDispatch(timeout=timeout, attempts=attempts)
 
 
-def method(path, cls, name, **dependencies):
+def method(path, cls, name, *, base=None, **dependencies):
+    """Compile ``cls.name`` from source. With ``base``, compile it inside a
+    subclass of ``base`` so ``super()`` resolves, and return the class."""
     tree = ast.parse(path.read_text())
     node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == cls)
     fn = next(
@@ -133,12 +135,17 @@ def method(path, cls, name, **dependencies):
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == name
     )
     fn.decorator_list = []
+    body = fn
+    if base is not None:
+        body = ast.parse(f"class {cls}(_Base):\n    pass\n").body[0]
+        body.body = [fn]
+        dependencies["_Base"] = base
     module = ast.Module(
         body=[
             ast.ImportFrom(
                 module="__future__", names=[ast.alias(name="annotations")], level=0
             ),
-            fn,
+            body,
         ],
         type_ignores=[],
     )
@@ -159,7 +166,7 @@ def method(path, cls, name, **dependencies):
     ns["logger"] = logging.getLogger("source-test")
     ns.update(dependencies)
     exec(compile(module, str(path), "exec"), ns)
-    return ns[name]
+    return ns[cls] if base is not None else ns[name]
 
 
 class PatchedSourceTest(unittest.IsolatedAsyncioTestCase):
@@ -171,42 +178,43 @@ class PatchedSourceTest(unittest.IsolatedAsyncioTestCase):
         for mode in ("prefill", "decode"):
             with self.subTest(mode=mode):
                 self._check_tokenizer_startup(mode)
-        fn = method(
-            self.root / (self.prefix + "managers/tokenizer_manager.py"),
-            "TokenizerManager",
-            "init_running_status",
-            get_disagg=lambda: NS(disaggregation_mode="null"),
-            get_parallel=lambda: NS(enable_dp_attention=True),
-            get_serving=lambda: NS(tokenizer_worker_num=1),
-            AcknowledgedDispatch=AcknowledgedDispatch,
-            ServerStatus=NS(Starting="starting"),
-            real_time=time.time,
-        )
+        fn = self._init_running_status("null", tp=4, attn_dp=4, attn_cp=1)
         with patch.dict(os.environ, MAAS_PREFILL_IPC_ACK="1"):
             with self.assertRaises(AssertionError):
-                fn(NS(server_args=NS(tp_size=4, dp_size=4, attn_cp_size=1)))
+                fn(NS())
 
-    def _check_tokenizer_startup(self, mode):
-        fn = method(
+    def _init_running_status(self, mode, *, tp, attn_dp, attn_cp):
+        return method(
             self.root / (self.prefix + "managers/tokenizer_manager.py"),
             "TokenizerManager",
             "init_running_status",
             get_disagg=lambda: NS(disaggregation_mode=mode),
             # Only config-backed properties exist in the tokenizer process.
-            get_parallel=lambda: NS(enable_dp_attention=True),
+            get_parallel=lambda: NS(
+                attn_dp_enabled=attn_dp > 1,
+                tp_size=tp,
+                attn_dp_size=attn_dp,
+                attn_cp_size=attn_cp,
+            ),
             get_serving=lambda: NS(tokenizer_worker_num=1),
             AcknowledgedDispatch=AcknowledgedDispatch,
             ServerStatus=NS(Starting="starting"),
             real_time=time.time,
         )
+
+    def _check_tokenizer_startup(self, mode):
+        fn = self._init_running_status(mode, tp=4, attn_dp=4, attn_cp=1)
         with patch.dict(os.environ, MAAS_PREFILL_IPC_ACK="1"):
-            owner = NS(server_args=NS(tp_size=4, dp_size=4, attn_cp_size=1))
+            owner = NS()
             fn(owner)
             self.assertTrue(owner._ipc_ack_enabled)
             self.assertEqual(owner.rid_to_state, {})
-            for tp, dp, cp in [(4, 2, 1), (4, 4, 2)]:
+            for tp, attn_dp, attn_cp in [(4, 2, 1), (4, 4, 2), (4, 1, 1)]:
+                fn = self._init_running_status(
+                    mode, tp=tp, attn_dp=attn_dp, attn_cp=attn_cp
+                )
                 with self.assertRaises(AssertionError):
-                    fn(NS(server_args=NS(tp_size=tp, dp_size=dp, attn_cp_size=cp)))
+                    fn(NS())
 
     def test_scheduler_wrapper_acks_after_admission_and_deduplicates(self):
         fn = method(
@@ -218,7 +226,7 @@ class PatchedSourceTest(unittest.IsolatedAsyncioTestCase):
         registry = AdmissionRegistry()
         owner = NS(
             _maas_admission_registry=lambda: registry,
-            _handle_generate_request_impl=lambda req: events.append("admit"),
+            _handle_generate_request_impl=lambda req, **kwargs: events.append("admit"),
             ipc_channels=NS(
                 send_to_tokenizer=NS(send_output=lambda ack, req: events.append("ack"))
             ),
@@ -234,10 +242,11 @@ class PatchedSourceTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_response_before_ack_survives_state_map_removal(self):
         path = self.root / (self.prefix + "managers/tokenizer_manager.py")
-        wait = method(
+        wait = method(path, "TokenizerManager", "_wait_one_response")
+        stream = method(
             path,
             "TokenizerManager",
-            "_wait_one_response",
+            "_stream_one_response",
             _REQUEST_STATE_WAIT_TIMEOUT=1,
         )
         # _handle_batch_output removes finished requests from this map. The
@@ -253,11 +262,15 @@ class PatchedSourceTest(unittest.IsolatedAsyncioTestCase):
             return None
 
         owner._handle_abort_finish_reason = abort_reason
+        owner._stream_one_response = lambda **kwargs: stream(owner, **kwargs)
         output = {"text": "done", "meta_info": {"finish_reason": {"type": "length"}}}
         state = NS(
             event=asyncio.Event(),
             out_list=[output],
             finished=True,
+            abort_sent=False,
+            dispatched=True,
+            customized_info_reported_keys=set(),
             time_stats=NS(response_sent_to_client_time=1),
         )
         state.event.set()
@@ -316,15 +329,22 @@ class PatchedSourceTest(unittest.IsolatedAsyncioTestCase):
         check = method(
             common, "CommonKVReceiver", "_check_rank_discovery_timeout", KVPoll=Poll
         )
-        poll = method(nixl, "NixlKVReceiver", "poll", KVPoll=Poll)
+        base = type(
+            "CommonKVReceiver",
+            (),
+            {"_poll": method(common, "CommonKVReceiver", "_poll", KVPoll=Poll)},
+        )
+        receiver_cls = method(nixl, "NixlKVReceiver", "_poll", base=base, KVPoll=Poll)
         for initial, expected in [
             (Poll.Bootstrapping, Poll.Failed),
             (Poll.WaitingForInput, Poll.WaitingForInput),
             (Poll.Success, Poll.Success),
         ]:
-            owner = NS(
+            owner = receiver_cls()
+            vars(owner).update(
                 conclude_state=None,
-                started_transfer=False,
+                _prefill_wait_start=None,
+                _check_waiting_timeout=lambda: None,
                 bootstrap_started_at=time.monotonic() - 1000,
                 bootstrap_room=1,
                 bootstrap_addr="local",
@@ -337,7 +357,7 @@ class PatchedSourceTest(unittest.IsolatedAsyncioTestCase):
             )
             owner._check_rank_discovery_timeout = lambda: check(owner)
             with patch.dict(os.environ, MAAS_RANK_DISCOVERY_TIMEOUT="180"):
-                self.assertEqual(poll(owner), expected)
+                self.assertEqual(owner._poll(), expected)
 
 
 if __name__ == "__main__":

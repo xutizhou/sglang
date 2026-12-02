@@ -40,8 +40,11 @@ and retrieval until scheduler admission has passed:
 - **IP, `FLEXKV_ENABLE_LAYERWISE_TRANSFER=1`:** the adapter registers ownership
   before starting H2D. Per-layer transfer counters fence consumption during
   forward. Fresh slots remain request-owned until normal cache completion.
-- **Hybrid:** both MP and IP restore into request-owned slots. Normal completion
-  inserts them through the inner unified cache, preserving SWA semantics.
+- **Hybrid:** both MP and IP restore into request-owned slots
+  (`load_back_is_cache_owned()` is False; `prefix_device_indices` appends them
+  after the matched path). The request's `checkpoint` inserts them through the
+  inner unified cache, preserving SWA semantics; `release_kv_cache` frees the
+  ones it does not insert.
 
 `flexkv_cache_lifecycle.py` contains the shared request identity, restore ledger,
 lease validation, and prefetch methods. Every tracking key includes
@@ -123,8 +126,8 @@ option; when changing layouts, use an empty or separately namespaced cache pool.
 Focused tests under `test/registered/unit/mem_cache/test_flexkv*` and
 `test/registered/unit/managers/test_flexkv*` cover request identity, ownership,
 abort/reset, admission, prefetch, namespace isolation, and Store locking. Run
-these together with `test_registry.py`, `test_prefill_adder.py`, and
-`test_evict_from_tree_cache.py` in a SGLang-compatible environment. They use
+these together with `test_registry.py` and `test_prefill_adder.py` in a
+SGLang-compatible environment. They use
 CPU tensors and mocked transfers and do not validate DMA or model outputs.
 
 For device validation, record both source revisions and topology, compare full

@@ -4,6 +4,11 @@ import pytest
 
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 from sglang.srt.environ import envs
+from sglang.srt.managers.scheduler_components.request_list import (
+    IndexedReqList,
+    ListKind,
+    move,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -13,16 +18,19 @@ def _request(tokens):
     return SimpleNamespace(
         origin_input_ids=[0] * tokens,
         output_ids=[],
-        prefix_indices=[],
+        prefix_len=0,
         pending_bootstrap=False,
         finished_reason=None,
         to_finish=None,
+        owner_list=None,
     )
 
 
 def _scheduler(requests):
+    waiting_queue = IndexedReqList(ListKind.WAITING)
+    move(requests, waiting_queue)
     return SimpleNamespace(
-        waiting_queue=requests,
+        waiting_queue=waiting_queue,
         chunked_req=None,
         page_size=256,
         max_prefill_tokens=35072,
@@ -53,7 +61,7 @@ def test_token_aware_admission(monkeypatch, tokens, should_delay, order):
             is should_delay
         )
     if order is not None:
-        assert scheduler.waiting_queue == [requests[index] for index in order]
+        assert list(scheduler.waiting_queue) == [requests[index] for index in order]
 
 
 def test_admission_releases_at_deadline(monkeypatch):

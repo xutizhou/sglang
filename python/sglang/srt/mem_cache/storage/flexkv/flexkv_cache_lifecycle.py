@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 
 def _as_handle(handle: Union[CacheRequestHandle, str]) -> CacheRequestHandle:
-    # The scheduler of this base still passes req.rid to the prefetch hooks.
+    # Tolerate a bare rid from older scheduler call sites.
     if isinstance(handle, CacheRequestHandle):
         return handle
     return CacheRequestHandle(rid=handle, attempt_id=0)
@@ -192,10 +192,13 @@ class FlexKVCacheLifecycleMixin:
         matched_prefix_tokens=None,
         extra_key=None,
         cache_salt=None,
+        storage_hit_end=None,
+        kv_hints=None,
     ) -> None:
         """Pass the complete token hash chain and the candidate's absolute offset."""
         rid = _request_key(handle)
-        del last_host_node, last_hash, prefix_keys
+        # FlexKV keys by token ids and fetches the whole candidate span.
+        del last_host_node, last_hash, prefix_keys, storage_hit_end, kv_hints
         namespace_kwargs = _namespace_kwargs(
             self.flexkv_connector, extra_key, cache_salt
         )

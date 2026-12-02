@@ -17,6 +17,7 @@ from sglang.srt.layers.attention import deepseek_v4_backend as dsv4_backend
 from sglang.srt.layers.attention.deepseek_v4_backend import DeepseekV4AttnBackend
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
+from sglang.srt.runtime_context import override_platform
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kits.attention_unittest.attention_methods.dsv4_attention import (
     DSV4_PAGE_SIZE,
@@ -64,7 +65,7 @@ _DECODE_CASE = DSV4AttentionCase(
 class TestDSV4Sm120CoreAttnRouting(CustomTestCase):
     """Which kernel each (SPARSE_PREFILL, TRITON_DECODE, mode) triple reaches.
 
-    `_is_sm120` is forced on so the contract is checked on any CUDA device;
+    `is_sm120` is forced on so the contract is checked on any CUDA device;
     every route is mocked, so no SM120 kernel is actually launched.
     """
 
@@ -87,7 +88,7 @@ class TestDSV4Sm120CoreAttnRouting(CustomTestCase):
             torch.no_grad(),
             forward_context(ForwardContext(attn_backend=fixture.backend)),
             envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.override(False),
-            mock.patch.object(dsv4_backend, "_is_sm120", True),
+            override_platform(is_sm120=True),
             mock.patch.object(
                 dsv4_backend, "_dsv4_triton_sparse_prefill", sparse_prefill
             ),
@@ -98,7 +99,7 @@ class TestDSV4Sm120CoreAttnRouting(CustomTestCase):
                 _raise(SPARSE_PREFILL),
             ),
             mock.patch(
-                "sglang.kernels.ops.attention.dsa.triton_sparse_mla_prefill"
+                "sglang.kernels.ops.attention.dsv4.triton_sparse_mla"
                 ".sparse_mla_prefill_paged_fp8_native",
                 _raise(TRITON_PAGED),
             ),

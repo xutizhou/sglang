@@ -15,25 +15,29 @@
 
 from __future__ import annotations
 
+import functools
+import logging
 import os
-from contextlib import nullcontext
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional
+from contextlib import contextmanager, nullcontext
+from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
 
-from sglang.kernels.ops.attention.dsv4 import (
-    mega_moe_pre_dispatch,
-    mega_moe_pre_dispatch_sm90,
-)
+from sglang.kernels.ops.moe.dsv4 import mega_moe_pre_dispatch
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
-from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
+from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.dp_attention import get_dp_global_num_tokens
+from sglang.srt.layers.moe.mega_gate import run_mega_gate, should_use_mega_gate
+from sglang.srt.layers.moe.mega_moe_sm90 import (
+    is_sm90_fp8_mega_moe_available,
+    run_sm90_mega_routed,
+)
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.models.deepseek_common.utils import _device_sm
-from sglang.srt.server_args import get_global_server_args
+from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
+from sglang.srt.utils import is_hip, is_sm100_supported
 
 if TYPE_CHECKING:
     from deep_gemm import SymmBuffer
@@ -42,18 +46,30 @@ if TYPE_CHECKING:
     from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
 
 
+logger = logging.getLogger(__name__)
+
 _MEGA_MOE_SYMM_BUFFER: dict = {}
+_is_hip = is_hip()
+
+# SM120 routed MegaMoE (DeepSeek-V4-Flash MXFP4 experts): a DeepGEMM routed-MoE
+# session or a FlashInfer SM120 Cake layer instead of the SM90/SM100 symm buffer.
 _SM120_ROUTED_MOE_STATE: dict = {}
-_MEGA_MOE_DG_ENV_APPLIED = False
+_SM120_MAX_TOKENS_PER_RANK = 8192
 _SM120_FLASHINFER_ENABLED: Optional[bool] = None
+
+
+def _use_amd_flydsl_mega_moe() -> bool:
+    # DeepGEMM MegaMoE has no ROCm kernels: megamoe on ROCm is aiter MegaMoEv2.
+    return _is_hip and get_moe_a2a_backend().is_megamoe()
 
 
 def _sm120_flashinfer_enabled() -> bool:
     """FlashInfer SM120 Cake MegaMoE dispatch: on by default when available.
 
     SGLANG_SM120_MEGAMOE_FLASHINFER=1/0 forces the choice. When unset, the
-    FlashInfer path is used if flashinfer.moe_ep imports (>=0.7.2); otherwise
-    fall back to the DeepGEMM kernel so older FlashInfer installs keep working.
+    FlashInfer path is used if this FlashInfer ships the SM120 Cake MegaMoE
+    kernel; otherwise fall back to the DeepGEMM kernel so FlashInfer installs
+    without it keep working.
     """
     global _SM120_FLASHINFER_ENABLED
     if _SM120_FLASHINFER_ENABLED is None:
@@ -62,145 +78,109 @@ def _sm120_flashinfer_enabled() -> bool:
             _SM120_FLASHINFER_ENABLED = value == "1"
         else:
             try:
-                from flashinfer.moe_ep import MegaConfig  # noqa: F401
+                # The symbols sm120_flashinfer_moe uses, not just flashinfer.moe_ep.
+                from flashinfer.moe_ep import MegaConfig, MoEEpLayer  # noqa: F401
+                from flashinfer.moe_ep.backends.mega.kernel.sm120.mxfp4_mxfp8_bf16_cake import (  # noqa: F401
+                    Sm120_Mxfp4_Mxfp8_Bf16_Cake_MegaMoeConfig,
+                )
 
                 _SM120_FLASHINFER_ENABLED = True
             except Exception:
-                import logging
-
-                logging.getLogger(__name__).warning(
-                    "SM120 MegaMoE: flashinfer.moe_ep unavailable; "
+                logger.warning(
+                    "SM120 MegaMoE: FlashInfer SM120 Cake MegaMoE unavailable; "
                     "falling back to the DeepGEMM kernel"
                 )
                 _SM120_FLASHINFER_ENABLED = False
     return _SM120_FLASHINFER_ENABLED
 
 
-@dataclass(frozen=True)
-class _MegaMoeArchConfig:
-    name: str
-    deep_gemm_entry: str
-    run_recipe: tuple[int, int, int]
-    scale_recipe: tuple[int, int]
-    pre_dispatch_group_size: int
-    fp4_weight_packed: bool
-    uses_raw_fp32_scales: bool
-    use_dp_max_tokens: bool
-    fold_routed_scaling_in_pre_dispatch: bool
-    uses_sm120_routed_api: bool = False
-
-
-_SM90_FP8_CONFIG = _MegaMoeArchConfig(
-    name="sm90_fp8",
-    deep_gemm_entry="fp8_mega_moe",
-    run_recipe=(128, 128, 128),
-    scale_recipe=(128, 128),
-    pre_dispatch_group_size=128,
-    fp4_weight_packed=False,
-    uses_raw_fp32_scales=True,
-    use_dp_max_tokens=True,
-    fold_routed_scaling_in_pre_dispatch=True,
-)
-_SM100_FP8_FP4_CONFIG = _MegaMoeArchConfig(
-    name="sm100_fp8_fp4",
-    deep_gemm_entry="fp8_fp4_mega_moe",
-    run_recipe=(1, 1, 32),
-    scale_recipe=(1, 32),
-    pre_dispatch_group_size=32,
-    fp4_weight_packed=True,
-    uses_raw_fp32_scales=False,
-    use_dp_max_tokens=False,
-    fold_routed_scaling_in_pre_dispatch=False,
-)
-_SM90_MXFP4_CONFIG = _MegaMoeArchConfig(
-    name="sm90_mxfp4",
-    deep_gemm_entry="mxfp4_mega_moe",
-    run_recipe=(1, 1, 32),
-    scale_recipe=(1, 32),
-    # 128, not the weight group size 32: SM90 activation quantization is
-    # group-128 regardless of weight format; group 32 is weight-scale only.
-    pre_dispatch_group_size=128,
-    fp4_weight_packed=True,
-    uses_raw_fp32_scales=True,
-    use_dp_max_tokens=True,
-    fold_routed_scaling_in_pre_dispatch=True,
-)
-_SM120_FP8_FP4_CONFIG = _MegaMoeArchConfig(
-    name="sm120_fp8_fp4",
-    deep_gemm_entry="fp8_fp4_routed_moe_sm120",
-    run_recipe=(1, 1, 32),
-    scale_recipe=(1, 32),
-    pre_dispatch_group_size=32,
-    fp4_weight_packed=True,
-    uses_raw_fp32_scales=False,
-    use_dp_max_tokens=True,
-    fold_routed_scaling_in_pre_dispatch=False,
-    uses_sm120_routed_api=True,
-)
-_MEGA_MOE_ARCH_CONFIGS = {
-    config.name: config
-    for config in (
-        _SM90_FP8_CONFIG,
-        _SM90_MXFP4_CONFIG,
-        _SM100_FP8_FP4_CONFIG,
-        _SM120_FP8_FP4_CONFIG,
+@functools.lru_cache(maxsize=1)
+def _deep_gemm_has_sm120_routed_moe() -> bool:
+    try:
+        import deep_gemm
+    except ImportError:
+        return False
+    has_api = all(
+        hasattr(deep_gemm, name)
+        for name in (
+            "fp8_fp4_routed_moe_sm120",
+            "SM120RoutedMoESession",
+            "SM120RoutedMoEWorkspace",
+        )
     )
-}
-
-MEGA_MOE_SUPPORTED_SM = (90, 100, 120)
-
-
-def _select_mega_moe_arch_config(
-    w13: torch.Tensor, w2: torch.Tensor
-) -> Optional[_MegaMoeArchConfig]:
-    if (
-        _device_sm == 90
-        and w13.dtype == torch.float8_e4m3fn
-        and w2.dtype == torch.float8_e4m3fn
-    ):
-        return _SM90_FP8_CONFIG
-    if (
-        _device_sm == 100
-        and w13.dtype == torch.int8
-        and w2.dtype == torch.int8
-    ):
-        return _SM100_FP8_FP4_CONFIG
-    if (
-        _device_sm == 90
-        and w13.dtype == torch.int8
-        and w2.dtype == torch.int8
-    ):
-        return _SM90_MXFP4_CONFIG
-    if (
-        _device_sm == 120
-        and w13.dtype == torch.int8
-        and w2.dtype == torch.int8
-    ):
-        return _SM120_FP8_FP4_CONFIG
-    return None
+    has_kernel = getattr(
+        getattr(deep_gemm, "_C", None), "has_sm120_routed_moe", lambda: False
+    )
+    return has_api and has_kernel()
 
 
-def _get_built_mega_moe_arch_config(experts) -> Optional[_MegaMoeArchConfig]:
-    return _MEGA_MOE_ARCH_CONFIGS.get(getattr(experts, "_mega_moe_arch", None))
+def _mega_moe_mma_type(experts) -> str:
+    if experts._mega_moe_nvfp4:
+        return "nvfp4xnvfp4"
+    # Per layer: a draft may differ from the target (draft_model_build_scope).
+    if experts._mega_moe_w4a4:
+        return "mxf4xmxf4"
+    # The kernel dispatches on the weight dtype: E4M3 weights are the W8A8
+    # (fp8xfp8) kind, packed E2M1 weights (int8/uint8) are W4A8.
+    return "fp8xfp8" if experts.w13_weight.dtype == torch.float8_e4m3fn else "fp8xfp4"
 
 
-def _apply_mega_moe_dg_env() -> None:
-    """Forward sglang's FP4/MXF4 opt-in flags to DeepGEMM via env vars.
+@functools.lru_cache(maxsize=1)
+def _mega_moe_max_num_sms() -> Optional[int]:
+    if _device_sm < 100:
+        # The SM90 MegaMoE implementation does not use the whole-grid clustered
+        # launch that needs a residency margin.
+        return None
 
-    DeepGEMM reads `DG_USE_FP4_ACTS` (and `DG_USE_MXF4_KIND`) at host-function
-    call time — both `get_symm_buffer_for_mega_moe` and `fp8_fp4_mega_moe`.
-    Forwarding once at first use is sufficient (these are static config
-    flags, not per-request state) and matches the `setdefault` pattern so
-    explicit `DG_USE_*` overrides from outside still win.
-    """
-    global _MEGA_MOE_DG_ENV_APPLIED
-    if _MEGA_MOE_DG_ENV_APPLIED:
+    # Physical count, not deep_gemm.get_num_sms(): two-batch overlap and the DSA
+    # indexer reconfigure that process-wide, so reserving on top would compound.
+    num_sms = torch.cuda.get_device_properties(device="cuda").multi_processor_count
+    reserved_num_sms = max(envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS.get(), 0)
+    return max(2, num_sms - reserved_num_sms)
+
+
+@contextmanager
+def _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
+    max_num_sms = _mega_moe_max_num_sms()
+    if max_num_sms is None:
+        yield
         return
-    if envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_USE_FP4_ACTS.get():
-        os.environ.setdefault("DG_USE_FP4_ACTS", "1")
-    if envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_USE_MXF4_KIND.get():
-        os.environ.setdefault("DG_USE_MXF4_KIND", "1")
-    _MEGA_MOE_DG_ENV_APPLIED = True
+
+    current_num_sms = deep_gemm.get_num_sms()
+    # Stay under an outer context's budget instead of claiming SMs back from it.
+    target_num_sms = min(max_num_sms, current_num_sms)
+    # Round down: the clustered launch needs an even CTA count.
+    target_num_sms -= target_num_sms % 2
+    if target_num_sms == current_num_sms:
+        yield
+        return
+
+    deep_gemm.set_num_sms(target_num_sms)
+    try:
+        yield
+    finally:
+        deep_gemm.set_num_sms(current_num_sms)
+
+
+def check_mega_moe_shapes(hidden: int, intermediate: int, mma_type: str) -> None:
+    # SGLang's pre-dispatch requires 16-byte input SF rows (hidden % 512).
+    # The pinned DeepGEMM FP8/FP4 path copies intermediate scales separately
+    # from token TMA loads, so intermediate % 128 suffices, including V4.1
+    # Flash's 2304-wide intermediate dimension. The MXFP4 path writes and loads
+    # the intermediate SFs MN-major (token-contiguous) as well, so it needs the
+    # same 128 only.
+    # Keep the existing restrictions on the other MMA paths.
+    scale_group = 16 if mma_type == "nvfp4xnvfp4" else 32
+    align = 128 if mma_type in ("fp8xfp4", "fp8xfp8", "mxf4xmxf4") else 16 * scale_group
+    hidden_align = 16 * scale_group
+    if hidden % hidden_align != 0 or intermediate % align != 0:
+        raise ValueError(
+            f"DeepGEMM MegaMoE ({mma_type}) needs hidden_size to be a multiple "
+            f"of {hidden_align} and moe_intermediate_size to be a multiple of "
+            f"{align}; got "
+            f"hidden_size={hidden}, moe_intermediate_size={intermediate}. "
+            "Use another --moe-a2a-backend for this model."
+        )
 
 
 def _get_mega_moe_symm_buffer(
@@ -210,58 +190,202 @@ def _get_mega_moe_symm_buffer(
     num_topk: int,
     hidden: int,
     intermediate_hidden: int,
-    config: _MegaMoeArchConfig,
+    num_shared_experts: int = 0,
+    *,
+    mma_type: str,
+    activation: str = "swiglu",
 ) -> SymmBuffer:
     import deep_gemm
 
-    key = (
-        id(group),
-        num_max_tokens_per_rank,
-        num_experts,
-        num_topk,
-        hidden,
-        intermediate_hidden,
-        config.name,
-    )
-    buf = _MEGA_MOE_SYMM_BUFFER.get(key)
-    if buf is None:
-        if config.name == _SM90_FP8_CONFIG.name:
-            get_symm_buffer = getattr(
-                deep_gemm,
-                "get_symm_buffer_for_sm90_mega_moe",
-                None,
-            )
-            if get_symm_buffer is None:
-                raise RuntimeError(
-                    "DeepGEMM SM90 MegaMoE requires "
-                    "get_symm_buffer_for_sm90_mega_moe; update DeepGEMM."
-                )
-        else:
-            # mega.hpp's mxfp4_mega_moe checks against the generic sizing fn,
-            # not the sm90-specific one, which undersizes the buffer here.
-            get_symm_buffer = deep_gemm.get_symm_buffer_for_mega_moe
-        buf = get_symm_buffer(
-            group,
-            num_experts,
+    with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
+        key = (
+            id(group),
             num_max_tokens_per_rank,
+            num_experts,
             num_topk,
             hidden,
             intermediate_hidden,
-            use_fp8_dispatch=True,
-            activation="swiglu",
+            mma_type,
+            activation,
+            num_shared_experts,
+            deep_gemm.get_num_sms(),
         )
-        _MEGA_MOE_SYMM_BUFFER[key] = buf
+        buf = _MEGA_MOE_SYMM_BUFFER.get(key)
+        if buf is None:
+            buf = deep_gemm.get_symm_buffer_for_mega_moe(
+                group,
+                num_experts,
+                num_max_tokens_per_rank,
+                num_topk,
+                hidden,
+                intermediate_hidden,
+                num_shared_experts=num_shared_experts,
+                mma_type=mma_type,
+                activation=activation,
+            )
+            _MEGA_MOE_SYMM_BUFFER[key] = buf
+            # Only the SM100 kernels read the SM locality map.
+            # Cache it and stop the MLOPart MPS helper, which blocks cuda-checkpoint.
+            if is_sm100_supported():
+                _destroy_mega_moe_localizer()
     return buf
 
 
-def _ensure_mega_moe_symm_buffer(moe: "DeepseekV2MoE") -> SymmBuffer:
-    from sglang.srt.distributed.parallel_state import get_moe_ep_group
+def _destroy_mega_moe_localizer() -> None:
+    """Stop DeepGEMM's MLOPart helper and wait for its MPS daemon and server to exit;
+    `deep_gemm.destroy_localizer` returns before the server frees its device memory."""
+    import deep_gemm
+    import psutil
 
-    config = _get_built_mega_moe_arch_config(moe.experts)
-    assert config is not None, "MegaMoE weights must be built before forward"
+    mps = []
+    try:
+        from deep_gemm.utils import mlopart
+
+        helper = mlopart._mlopart
+        if helper is not None:
+            mps = psutil.Process(helper.client.pid).children(recursive=True)
+    except (ImportError, AttributeError, psutil.Error):
+        pass
+    deep_gemm.destroy_localizer()
+    # On B300 a 5 s pause was enough for the MPS server to free its memory;
+    # not tuned further.
+    _, alive = psutil.wait_procs(mps, timeout=5)
+    if alive:
+        logger.warning(
+            f"MLOPart MPS processes still running after 5 s: {[p.pid for p in alive]}"
+        )
+
+
+def is_mega_moe_experts_ready(experts) -> bool:
+    if not experts._mega_moe_weights_built:
+        return False
+    if _device_sm == 90:
+        return is_sm90_fp8_mega_moe_available(experts)
+    if _device_sm == 120:
+        return getattr(experts, "_mega_moe_sm120_routed", False)
+    # The SM100 mega kernels exist for compute capability 10.x only.
+    return _device_sm // 10 == 10
+
+
+def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool:
+    if _use_amd_flydsl_mega_moe():
+        from sglang.srt.layers.moe.mega_moe_flydsl import (
+            should_use_mega_moe as should_use_flydsl_mega_moe,
+        )
+
+        return should_use_flydsl_mega_moe(moe, hidden_states)
+
+    if not get_moe_a2a_backend().is_megamoe():
+        return False
+    if not is_mega_moe_experts_ready(moe.experts):
+        return False
+    if _device_sm == 120:
+        # The SM120 routed path has no non-mega fallback for its weight layout.
+        if hidden_states.shape[0] > _SM120_MAX_TOKENS_PER_RANK:
+            raise ValueError(
+                "SM120 MegaMoE supports at most "
+                f"{_SM120_MAX_TOKENS_PER_RANK} tokens per rank, got "
+                f"{hidden_states.shape[0]}"
+            )
+        return True
+    if get_is_capture_mode():
+        return True
+
+    global_num_tokens = get_dp_global_num_tokens()
+    if global_num_tokens and not is_dsa_enable_prefill_cp():
+        max_tokens_per_rank = max(global_num_tokens)
+    else:
+        max_tokens_per_rank = hidden_states.shape[0]
+    cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
+    if max_tokens_per_rank <= cap:
+        return True
+    assert not getattr(moe.experts, "_mega_moe_weights_localized", False), (
+        f"mega MoE: {max_tokens_per_rank} tokens per rank exceed "
+        f"SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK={cap}; localized "
+        f"weights have no non-mega fallback — raise the env var to cover the "
+        f"per-rank rows"
+    )
+    return False
+
+
+def should_fuse_mega_moe_shared_experts(moe: DeepseekV2MoE) -> bool:
+    # DeepGEMM's in-kernel shared expert takes FP8 weights on SM100 fp8xfp4 only.
+    return (
+        get_moe_a2a_backend().is_megamoe()
+        and getattr(moe.experts, "_mega_moe_weights_built", False)
+        and is_sm100_supported()
+        and _mega_moe_mma_type(moe.experts) == "fp8xfp4"
+        and moe.shared_experts_is_fp8
+        and moe.shared_experts_weight_block_size is not None
+        and moe.shared_experts_weight_block_size[1] % 32 == 0
+    )
+
+
+def forward_mega_moe(
+    moe: DeepseekV2MoE,
+    hidden_states: torch.Tensor,
+    forward_batch: Optional[ForwardBatch] = None,
+    input_ids_global: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    if _use_amd_flydsl_mega_moe():
+        from sglang.srt.layers.moe.mega_moe_flydsl import (
+            forward_mega_moe as forward_flydsl_mega_moe,
+        )
+
+        return forward_flydsl_mega_moe(
+            moe, hidden_states, forward_batch, input_ids_global
+        )
+
+    num_tokens = hidden_states.shape[0]
+    fused_shared = moe.mega_shared_l1_weights is not None
+    fork_mega_moe = (
+        moe.alt_stream is not None
+        and (fused_shared or moe.num_fused_shared_experts == 0)
+        and num_tokens > 0
+        and get_is_capture_mode()
+    )
+
+    if fork_mega_moe:
+        current_stream = torch.cuda.current_stream()
+        moe.alt_stream.wait_stream(current_stream)
+        mega_stream_ctx = torch.cuda.stream(moe.alt_stream)
+    else:
+        mega_stream_ctx = nullcontext()
+
+    shared_output = None if fused_shared else moe._forward_shared_experts(hidden_states)
+
+    # MegaMoE counts the layer's EPLB load in-kernel; the router must not count it too.
+    eplb_load_row = _local_eplb_load_row(moe)
+    with (
+        mega_stream_ctx,
+        (
+            get_global_expert_distribution_recorder().disable_this_region()
+            if eplb_load_row is not None
+            else nullcontext()
+        ),
+    ):
+        y = _run_mega_routed(
+            moe,
+            hidden_states,
+            forward_batch,
+            input_ids_global,
+            num_tokens,
+            eplb_load_row=eplb_load_row,
+        )
+
+    if fork_mega_moe:
+        current_stream.wait_stream(moe.alt_stream)
+
+    if shared_output is not None:
+        y.add_(shared_output)
+    return y
+
+
+def _mega_moe_buffer(moe: DeepseekV2MoE):
+    from sglang.srt.runtime_context import get_parallel
 
     return _get_mega_moe_symm_buffer(
-        get_moe_ep_group().device_group,
+        get_parallel().moe_ep_group.device_group,
         num_experts=moe.experts.num_experts,
         num_max_tokens_per_rank=(
             envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
@@ -269,8 +393,420 @@ def _ensure_mega_moe_symm_buffer(moe: "DeepseekV2MoE") -> SymmBuffer:
         num_topk=moe.config.num_experts_per_tok + moe.num_fused_shared_experts,
         hidden=moe.config.hidden_size,
         intermediate_hidden=moe.config.moe_intermediate_size,
-        config=config,
+        num_shared_experts=(
+            0 if moe.mega_shared_l1_weights is None else moe.n_shared_experts
+        ),
+        mma_type=_mega_moe_mma_type(moe.experts),
     )
+
+
+def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
+    """Allocate the MegaMoE symmetric buffers before the KV cache is sized, so the
+    KV budget charges them like the weights rather than the runtime slack."""
+    if not get_moe_a2a_backend().is_megamoe() or _use_amd_flydsl_mega_moe():
+        return
+    if _device_sm == 120:
+        # The SM120 routed path keeps no DeepGEMM symmetric buffer.
+        return
+    from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
+
+    buffers = {}
+    for module in model.modules():
+        if isinstance(module, DeepseekV2MoE) and is_mega_moe_experts_ready(
+            module.experts
+        ):
+            buf = _mega_moe_buffer(module)
+            buffers[id(buf)] = buf
+    if buffers:
+        logger.info(
+            "MegaMoE symmetric buffers resident before KV cache sizing: "
+            f"{len(buffers)}, "
+            f"{sum(b.buffer.nbytes for b in buffers.values()) / (1 << 30):.2f} GB"
+        )
+    if _is_mega_moe_localization_enabled():
+        # Localization (re)started the MLOPart helper. The stop on buffer creation
+        # misses a reused buffer (MTP draft) and one created at the first forward.
+        _destroy_mega_moe_localizer()
+
+
+MEGA_MOE_INPUT_TAG = "_mega_moe_input_in_buffer"
+
+
+class MegaMoeInput(NamedTuple):
+    buf: SymmBuffer
+    num_tokens: int
+    x: torch.Tensor
+    routed_sf: torch.Tensor
+    shared_sf: torch.Tensor
+    shared_block_m: int
+
+    def views(self):
+        return (self.x, self.routed_sf, self.shared_sf, self.shared_block_m)
+
+    def mark(self, rows: torch.Tensor) -> None:
+        setattr(rows, MEGA_MOE_INPUT_TAG, (self.buf, self.num_tokens))
+
+
+def _mega_moe_input_in_buffer(rows: torch.Tensor, buf, num_tokens: int) -> bool:
+    tag = getattr(rows, MEGA_MOE_INPUT_TAG, None)
+    return tag is not None and tag[0] is buf and tag[1] == num_tokens
+
+
+def mega_moe_input_target(
+    moe: DeepseekV2MoE, hidden_states: torch.Tensor, forward_batch
+) -> Optional[MegaMoeInput]:
+    if not (
+        should_use_mega_gate(moe, hidden_states, forward_batch)
+        and get_moe_a2a_backend().is_megamoe()
+        and is_mega_moe_experts_ready(moe.experts)
+        and moe.mega_shared_l1_weights is not None
+        and _mega_moe_mma_type(moe.experts) == "fp8xfp4"
+    ):
+        return None
+    import deep_gemm
+
+    buf = _mega_moe_buffer(moe)
+    num_tokens = hidden_states.shape[0]
+    x = buf.x[:num_tokens]
+    if x.dtype != torch.float8_e4m3fn:
+        x = x.view(torch.float8_e4m3fn)
+    routed_sf = buf.x_sf[:num_tokens]
+    if not routed_sf.is_contiguous():
+        return None
+    shared_block_m = deep_gemm.get_block_m_for_mega_moe(
+        num_ranks=buf.group.size(),
+        num_experts=buf.num_experts,
+        num_max_tokens_per_rank=buf.num_max_tokens_per_rank,
+        num_tokens=num_tokens,
+        num_topk=buf.num_topk,
+        mma_type=buf.mma_type,
+        global_num_tokens=_mega_moe_global_tokens_hint(buf),
+    )
+    return MegaMoeInput(
+        buf,
+        num_tokens,
+        x,
+        routed_sf,
+        buf.shared_l1_acts_sf[:num_tokens],
+        shared_block_m,
+    )
+
+
+def _run_mega_routed(
+    moe: DeepseekV2MoE,
+    hidden_states: torch.Tensor,
+    forward_batch: Optional[ForwardBatch],
+    input_ids_global: Optional[torch.Tensor],
+    num_tokens: int,
+    eplb_load_row: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    hidden_size = moe.config.hidden_size
+    sm120_num_tokens = None
+    if _device_sm == 120:
+        # Every EP rank launches the SM120 routed kernel on the DP-synced bucket.
+        sm120_num_tokens = _get_effective_num_tokens(num_tokens)
+        if sm120_num_tokens == 0:
+            return hidden_states.new_empty((0, hidden_size))
+        buf = None
+    else:
+        buf = _mega_moe_buffer(moe)
+
+    routing = None
+    if should_use_mega_gate(moe, hidden_states, forward_batch):
+        import deep_gemm
+
+        with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
+            routing = run_mega_gate(
+                moe,
+                hidden_states,
+                input_ids_global,
+                # Only the fp8xfp4 pre-dispatch can skip its top-k copy (kCopyTopk).
+                buf if _mega_moe_mma_type(moe.experts) == "fp8xfp4" else None,
+                forward_batch,
+            )
+
+    if routing is not None:
+        topk_ids = routing.topk_ids
+        topk_weights = routing.topk_weights
+        routed_scaling_factor = routing.routed_scaling_factor
+    elif num_tokens > 0:
+        router_logits = moe.gate(hidden_states, forward_batch=forward_batch)
+        topk_kwargs = {"input_ids": input_ids_global} if moe.is_hash else {}
+        if (
+            not moe.is_hash
+            and getattr(moe.gate, "e_score_correction_bias_vl", None) is not None
+        ):
+            topk_output = vision_topk(
+                moe,
+                router_logits,
+                input_ids_global,
+            )
+        else:
+            topk_output = moe.topk(
+                hidden_states,
+                router_logits,
+                **topk_kwargs,
+            )
+        topk_ids = topk_output.topk_ids
+        topk_weights = topk_output.topk_weights
+    else:
+        topk_ids = None
+        topk_weights = None
+    if routing is None:
+        routed_scaling_factor = (
+            1.0
+            if moe.routed_scaling_factor_fused_in_topk
+            else float(moe.routed_scaling_factor)
+        )
+
+    if sm120_num_tokens is not None:
+        return _run_sm120_routed(
+            moe,
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            sm120_num_tokens,
+            routed_scaling_factor=routed_scaling_factor,
+        )
+
+    return run_mega_routed_experts(
+        moe.experts,
+        hidden_states,
+        topk_ids,
+        topk_weights,
+        hidden_size=hidden_size,
+        intermediate_size=moe.config.moe_intermediate_size,
+        top_k=moe.config.num_experts_per_tok + moe.num_fused_shared_experts,
+        num_tokens=num_tokens,
+        activation_clamp=moe.experts.moe_runner_config.swiglu_limit,
+        routed_scaling_factor=routed_scaling_factor,
+        num_shared_experts=(
+            0 if moe.mega_shared_l1_weights is None else moe.n_shared_experts
+        ),
+        shared_l1_weights=moe.mega_shared_l1_weights,
+        shared_l2_weights=moe.mega_shared_l2_weights,
+        routing_in_buffer=routing is not None and routing.in_buffer,
+        buf=buf,
+        eplb_load_row=eplb_load_row,
+    )
+
+
+def _local_eplb_load_row(moe: DeepseekV2MoE) -> Optional[torch.Tensor]:
+    # MegaMoE adds the rows each local expert receives to this rank's slice of the
+    # physical count row; the cross-rank sum at dump time gives the global counts.
+    if (
+        # Only the SM100 kernels count in-kernel; SM90 / SM120 count at top-k.
+        _device_sm in (90, 120)
+        or _mega_moe_mma_type(moe.experts) != "fp8xfp4"
+        # Per-rank shared slots are physical experts EPLB does not know about.
+        or moe.num_fused_shared_experts > 0
+    ):
+        return None
+    from sglang.srt.runtime_context import get_parallel
+
+    group = get_parallel().moe_ep_group.device_group
+    return (
+        get_global_expert_distribution_recorder().get_current_pass_local_count_buffer(
+            num_experts=moe.experts.num_experts,
+            ep_rank=group.rank(),
+            ep_size=group.size(),
+        )
+    )
+
+
+def run_mega_routed_experts(
+    experts,
+    hidden_states: torch.Tensor,
+    topk_ids: Optional[torch.Tensor],
+    topk_weights: Optional[torch.Tensor],
+    *,
+    hidden_size: int,
+    intermediate_size: int,
+    top_k: int,
+    num_tokens: int,
+    activation_clamp: Optional[float] = None,
+    routed_scaling_factor: float = 1.0,
+    activation: str = "swiglu",
+    num_shared_experts: int = 0,
+    shared_l1_weights=None,
+    shared_l2_weights=None,
+    routing_in_buffer: bool = False,
+    buf: Optional[SymmBuffer] = None,
+    eplb_load_row: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    # Rows are this rank's tokens; the returned rows are fully combined.
+    import deep_gemm
+
+    from sglang.srt.runtime_context import get_parallel
+
+    num_max_tokens_per_rank = (
+        envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
+    )
+    assert num_tokens <= num_max_tokens_per_rank, (
+        f"mega MoE: num_tokens={num_tokens} exceeds cap "
+        f"SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK="
+        f"{num_max_tokens_per_rank}; raise the env var or lower "
+        f"--cuda-graph-max-bs-decode / --chunked-prefill-size accordingly"
+    )
+
+    mma_type = _mega_moe_mma_type(experts)
+    if buf is None:
+        buf = _get_mega_moe_symm_buffer(
+            get_parallel().moe_ep_group.device_group,
+            num_experts=experts.num_experts,
+            num_max_tokens_per_rank=num_max_tokens_per_rank,
+            num_topk=top_k,
+            hidden=hidden_size,
+            intermediate_hidden=intermediate_size,
+            num_shared_experts=num_shared_experts,
+            mma_type=mma_type,
+            activation=activation,
+        )
+
+    if routing_in_buffer:
+        assert num_tokens > 0 and _device_sm != 90 and mma_type == "fp8xfp4"
+        topk_ids_in = topk_weights_in = None
+    elif num_tokens > 0:
+        topk_ids_in = topk_ids.to(torch.int32)
+        topk_weights_in = topk_weights.to(torch.float32)
+    else:
+        topk_ids_in = hidden_states.new_empty((0, top_k), dtype=torch.int32)
+        topk_weights_in = hidden_states.new_empty((0, top_k), dtype=torch.float32)
+
+    if _device_sm == 90:
+        return run_sm90_mega_routed(
+            experts,
+            hidden_states,
+            topk_ids_in,
+            topk_weights_in,
+            buf,
+            num_tokens,
+            hidden_size=hidden_size,
+            activation_clamp=activation_clamp,
+            routed_scaling_factor=routed_scaling_factor,
+        )
+
+    # Both FP8 types go through the JIT pre-dispatch below, which folds the scale
+    # in-kernel; scaling here as well would apply it twice.
+    jit_pre_dispatch = mma_type in ("fp8xfp4", "fp8xfp8")
+    if routed_scaling_factor != 1.0:
+        assert not routing_in_buffer
+        if not jit_pre_dispatch:
+            topk_weights_in = topk_weights_in * routed_scaling_factor
+
+    global_num_tokens = _mega_moe_global_tokens_hint(buf)
+    mega_kwargs = {"recipe": (1, 1, 32)}
+    if mma_type == "nvfp4xnvfp4":
+        # Per-token outer scales go to buf.x_scales; the kernel folds them with
+        # the per-expert alphas in the L1 / L2 epilogues.
+        deep_gemm.mega_moe_pre_dispatch(
+            hidden_states,
+            topk_ids_in,
+            topk_weights_in,
+            buf.x,
+            buf.x_sf,
+            buf.topk_idx,
+            buf.topk_weights,
+            num_tokens=num_tokens,
+            group_size=16,
+            mma_type=mma_type,
+            buf_x_scales=buf.x_scales,
+        )
+        mega_kwargs = {
+            "recipe": (1, 1, 16),
+            "use_x_scales": True,
+            "l1_alphas": experts.mega_l1_alphas,
+            "l2_alphas": experts.mega_l2_alphas,
+            "l2_act_scales": experts.mega_l2_act_scales,
+        }
+        if experts._mega_moe_trtllm_layout:
+            mega_kwargs["weight_layout"] = "trtllm"
+    elif mma_type == "mxf4xmxf4":
+        # FP4 path goes through DeepGEMM's mega_moe_pre_dispatch which
+        # handles the E2M1 packing variant. The jit implementation
+        # only emits FP8.
+        deep_gemm.mega_moe_pre_dispatch(
+            hidden_states,
+            topk_ids_in,
+            topk_weights_in,
+            buf.x,
+            buf.x_sf,
+            buf.topk_idx,
+            buf.topk_weights,
+            num_tokens=num_tokens,
+            group_size=32,
+            mma_type=mma_type,
+        )
+    else:
+        shared_block_m = 0
+        if shared_l1_weights is not None:
+            shared_block_m = deep_gemm.get_block_m_for_mega_moe(
+                num_ranks=buf.group.size(),
+                num_experts=buf.num_experts,
+                # DeepGEMM rounds the requested capacity up for its buffer.
+                num_max_tokens_per_rank=buf.num_max_tokens_per_rank,
+                # Match the non-null output allocation passed to DeepGEMM.
+                num_tokens=max(num_tokens, 1),
+                num_topk=buf.num_topk,
+                mma_type=buf.mma_type,
+                global_num_tokens=global_num_tokens,
+            )
+        if not (
+            routing_in_buffer
+            and _mega_moe_input_in_buffer(hidden_states, buf, num_tokens)
+        ):
+            mega_moe_pre_dispatch(
+                hidden_states,
+                buf.topk_idx if routing_in_buffer else topk_ids_in,
+                buf.topk_weights if routing_in_buffer else topk_weights_in,
+                buf.x,
+                buf.x_sf,
+                buf.topk_idx,
+                buf.topk_weights,
+                quant_group_size=32,
+                shared_x_sf=(
+                    buf.shared_l1_acts_sf if shared_l1_weights is not None else None
+                ),
+                shared_block_m=shared_block_m,
+                copy_topk=not routing_in_buffer,
+                topk_weight_scale=routed_scaling_factor,
+            )
+
+    if global_num_tokens is not None:
+        mega_kwargs["global_num_tokens"] = global_num_tokens
+    if eplb_load_row is not None:
+        mega_kwargs["cumulative_local_expert_recv_stats"] = eplb_load_row
+
+    # Allocate at least one row so y has a non-null CUDA data_ptr;
+    # the DeepGEMM tvm-ffi binding rejects nullptr in convert_to_torch_tensor().
+    y = torch.empty(
+        (max(num_tokens, 1), hidden_size),
+        dtype=torch.bfloat16,
+        device=hidden_states.device,
+    )
+    with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
+        deep_gemm.fp8_fp4_mega_moe(
+            y,
+            experts.mega_l1_weights,
+            experts.mega_l2_weights,
+            buf,
+            shared_l1_weights=shared_l1_weights,
+            shared_l2_weights=shared_l2_weights,
+            activation=activation,
+            activation_clamp=activation_clamp,
+            fast_math=True,
+            **mega_kwargs,
+        )
+    return y[:num_tokens]
+
+
+def _mega_moe_global_tokens_hint(buf) -> Optional[int]:
+    counts = get_dp_global_num_tokens()
+    if not counts or buf.group.size() % len(counts) != 0:
+        return None
+    if get_is_capture_mode() or is_dsa_enable_prefill_cp():
+        return None
+    return min(int(sum(counts)), buf.group.size() * buf.num_max_tokens_per_rank)
 
 
 def _get_dp_global_num_tokens_or_none() -> Optional[list[int]]:
@@ -280,25 +816,55 @@ def _get_dp_global_num_tokens_or_none() -> Optional[list[int]]:
         return None
 
 
-def _deep_gemm_supports_mega_moe_config(config: _MegaMoeArchConfig) -> bool:
+def _get_prefill_cp_size_or_one() -> int:
     try:
-        import deep_gemm
-    except ImportError:
-        return False
-    if not hasattr(deep_gemm, config.deep_gemm_entry):
-        return False
-    if config.uses_sm120_routed_api:
-        has_api = all(
-            hasattr(deep_gemm, name)
-            for name in ("SM120RoutedMoESession", "SM120RoutedMoEWorkspace")
+        if is_dsa_enable_prefill_cp():
+            from sglang.srt.runtime_context import get_parallel
+
+            return int(get_parallel().attn_cp_size)
+    except Exception:
+        return 1
+    return 1
+
+
+def _get_max_tokens_per_rank(global_num_tokens: list[int]) -> int:
+    """Largest per-rank token count behind the DP-synced counts.
+
+    Under DSA prefill CP one attention DP group spans all CP ranks, so the
+    DP-synced counts are whole-sequence counts while each CP rank holds only
+    its round-robin share; the collective launch must be sized to the largest
+    share, not to the whole sequence.
+    """
+    global_max = max(global_num_tokens)
+    cp_size = _get_prefill_cp_size_or_one()
+    if cp_size > 1:
+        global_max = -(-global_max // cp_size)
+    return global_max
+
+
+def _get_effective_num_tokens(num_tokens: int) -> int:
+    """Rows of the SM120 routed launch: every EP rank runs the same token bucket."""
+    global_num_tokens = _get_dp_global_num_tokens_or_none()
+    if _sm120_flashinfer_enabled():
+        if not global_num_tokens:
+            raise RuntimeError("FlashInfer SM120 MegaMoE requires DP token counts")
+        bucket = _get_max_tokens_per_rank(global_num_tokens)
+        if num_tokens > bucket:
+            raise ValueError("DP token bucket is smaller than local hidden states")
+        return bucket
+    if not global_num_tokens:
+        effective_num_tokens = num_tokens
+    else:
+        effective_num_tokens = max(
+            _get_max_tokens_per_rank(global_num_tokens), num_tokens
         )
-        has_kernel = getattr(
-            getattr(deep_gemm, "_C", None),
-            "has_sm120_routed_moe",
-            lambda: False,
-        )
-        return has_api and has_kernel()
-    return True
+    # PD prefill warmup can launch fewer rows than one activation quant group.
+    if 0 < effective_num_tokens < 32:
+        from sglang.srt.runtime_context import get_disagg
+
+        if get_disagg().disaggregation_mode == "prefill":
+            return 32
+    return effective_num_tokens
 
 
 def _get_sm120_routed_moe_state(group):
@@ -321,354 +887,28 @@ def _get_sm120_routed_moe_state(group):
     return state
 
 
-def _get_prefill_cp_size_or_one() -> int:
-    try:
-        from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
-        from sglang.srt.runtime_context import get_parallel
-
-        if is_dsa_enable_prefill_cp():
-            return int(get_parallel().attn_cp_size)
-    except Exception:
-        return 1
-    return 1
-
-
-def _get_max_tokens_per_rank(global_num_tokens: list[int]) -> int:
-    """Largest per-rank token count behind the DP-synced counts.
-
-    Under DSA prefill CP one attention DP group spans all CP ranks, so the
-    DP-synced counts are whole-sequence counts while each CP rank holds only
-    its round-robin share; the collective launch must be sized to the largest
-    share, not to the whole sequence.
-    """
-    global_max = max(global_num_tokens)
-    cp_size = _get_prefill_cp_size_or_one()
-    if cp_size > 1:
-        global_max = -(-global_max // cp_size)
-    return global_max
-
-
-def _get_effective_num_tokens(config: _MegaMoeArchConfig, num_tokens: int) -> int:
-    if not config.use_dp_max_tokens:
-        return num_tokens
-    global_num_tokens = _get_dp_global_num_tokens_or_none()
-    if (
-        config.uses_sm120_routed_api
-        and _sm120_flashinfer_enabled()
-    ):
-        if not global_num_tokens:
-            raise RuntimeError("FlashInfer SM120 MegaMoE requires DP token counts")
-        bucket = _get_max_tokens_per_rank(global_num_tokens)
-        if num_tokens > bucket:
-            raise ValueError("DP token bucket is smaller than local hidden states")
-        return bucket
-    if not global_num_tokens:
-        effective_num_tokens = num_tokens
-    else:
-        effective_num_tokens = max(
-            _get_max_tokens_per_rank(global_num_tokens), num_tokens
-        )
-    if (
-        0 < effective_num_tokens < config.pre_dispatch_group_size
-        and _get_disaggregation_mode_or_none() == "prefill"
-    ):
-        return config.pre_dispatch_group_size
-    return effective_num_tokens
-
-
-
-def _get_disaggregation_mode_or_none() -> Optional[str]:
-    try:
-        return getattr(get_global_server_args(), "disaggregation_mode", None)
-    except ValueError:
-        return None
-
-
-def should_use_mega_moe(moe: "DeepseekV2MoE", hidden_states: torch.Tensor) -> bool:
-    if not get_moe_a2a_backend().is_megamoe():
-        return False
-    if not getattr(moe.experts, "_mega_moe_weights_built", False):
-        return False
-
-    config = _get_built_mega_moe_arch_config(moe.experts)
-    if config is None or not _deep_gemm_supports_mega_moe_config(config):
-        return False
-    if config.uses_sm120_routed_api:
-        if hidden_states.shape[0] > 8192:
-            raise ValueError(
-                "SM120 MegaMoE supports at most 8192 tokens per rank, got "
-                f"{hidden_states.shape[0]}"
-            )
-        return True
-    is_capture_mode = get_is_capture_mode()
-    max_tokens_per_rank = _get_effective_num_tokens(config, hidden_states.shape[0])
-    if is_capture_mode:
-        return True
-    cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
-    return max_tokens_per_rank <= cap
-
-
-def forward_mega_moe(
-    moe: DeepseekV2MoE,
-    hidden_states: torch.Tensor,
-    forward_batch: Optional[ForwardBatch] = None,
-    input_ids_global: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
-    num_tokens = hidden_states.shape[0]
-
-    sbo_overlap_flag = (
-        moe.alt_stream is not None
-        and moe.num_fused_shared_experts == 0
-        and num_tokens > 0
-        and get_is_capture_mode()
-    )
-
-    if sbo_overlap_flag:
-        current_stream = torch.cuda.current_stream()
-        moe.alt_stream.wait_stream(current_stream)
-        shared_output = moe._forward_shared_experts(hidden_states)
-        mega_stream_ctx = torch.cuda.stream(moe.alt_stream)
-    else:
-        shared_output = moe._forward_shared_experts(hidden_states)
-        mega_stream_ctx = nullcontext()
-
-    with mega_stream_ctx:
-        y = _run_mega_routed(
-            moe, hidden_states, forward_batch, input_ids_global, num_tokens
-        )
-
-    if sbo_overlap_flag:
-        current_stream.wait_stream(moe.alt_stream)
-
-    if shared_output is not None:
-        y.add_(shared_output)
-    return y
-
-
-def _run_mega_routed(
-    moe: DeepseekV2MoE,
-    hidden_states: torch.Tensor,
-    forward_batch: Optional[ForwardBatch],
-    input_ids_global: Optional[torch.Tensor],
-    num_tokens: int,
-) -> torch.Tensor:
-    import deep_gemm
-
-    from sglang.srt.distributed.parallel_state import get_moe_ep_group
-
-    config = _get_built_mega_moe_arch_config(moe.experts)
-    assert config is not None, "MegaMoE weights must be built before forward"
-
-    hidden_size = moe.config.hidden_size
-    effective_num_tokens = _get_effective_num_tokens(config, num_tokens)
-    if config.use_dp_max_tokens and effective_num_tokens == 0:
-        if not config.uses_sm120_routed_api:
-            _ensure_mega_moe_symm_buffer(moe)
-        return hidden_states.new_empty((0, hidden_size))
-
-    if num_tokens > 0:
-        router_logits = moe.gate(hidden_states, forward_batch=forward_batch)
-        topk_kwargs = {"input_ids": input_ids_global} if moe.is_hash else {}
-        with get_global_expert_distribution_recorder().with_current_layer(
-            moe.layer_id
-        ):
-            topk_output = moe.topk(
-                hidden_states,
-                router_logits,
-                num_token_non_padded=(
-                    forward_batch.num_token_non_padded
-                    if forward_batch is not None
-                    else None
-                ),
-                expert_location_dispatch_info=ExpertLocationDispatchInfo.init_new(
-                    layer_id=moe.layer_id,
-                ),
-                **topk_kwargs,
-            )
-        topk_ids = topk_output.topk_ids
-        topk_weights = topk_output.topk_weights
-    else:
-        topk_ids = None
-        topk_weights = None
-
-    if config.uses_sm120_routed_api:
-        return _run_sm120_routed(
-            moe,
-            hidden_states,
-            topk_ids,
-            topk_weights,
-            effective_num_tokens,
-        )
-
-    moe_ep_group = get_moe_ep_group()
-    ep_group = moe_ep_group.device_group
-    num_experts = moe.experts.num_experts
-    top_k = moe.config.num_experts_per_tok + moe.num_fused_shared_experts
-    intermediate_size = moe.config.moe_intermediate_size
-    num_max_tokens_per_rank = (
-        envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
-    )
-    assert effective_num_tokens <= num_max_tokens_per_rank, (
-        f"mega MoE: effective_num_tokens={effective_num_tokens} exceeds cap "
-        f"SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK="
-        f"{num_max_tokens_per_rank}; raise the env var or shrink "
-        f"cuda_graph_max_bs / chunked_prefill_size accordingly"
-    )
-    buf = _get_mega_moe_symm_buffer(
-        ep_group,
-        num_experts=num_experts,
-        num_max_tokens_per_rank=num_max_tokens_per_rank,
-        num_topk=top_k,
-        hidden=hidden_size,
-        intermediate_hidden=intermediate_size,
-        config=config,
-    )
-    dispatch_num_tokens = effective_num_tokens if config.use_dp_max_tokens else num_tokens
-    dispatch_hidden_states = hidden_states
-    pad_dispatch_inputs = dispatch_num_tokens > num_tokens
-    if pad_dispatch_inputs:
-        dispatch_hidden_states = hidden_states.new_zeros(
-            (dispatch_num_tokens, hidden_size)
-        )
-        if num_tokens > 0:
-            dispatch_hidden_states[:num_tokens].copy_(hidden_states)
-
-    if num_tokens > 0:
-        topk_ids_in = topk_ids.to(torch.int32)
-        topk_weights_in = topk_weights.to(torch.float32)
-    else:
-        topk_ids_in = hidden_states.new_empty((0, top_k), dtype=torch.int32)
-        topk_weights_in = hidden_states.new_empty((0, top_k), dtype=torch.float32)
-    if pad_dispatch_inputs:
-        padded_topk_ids = hidden_states.new_full(
-            (dispatch_num_tokens, top_k), -1, dtype=torch.int32
-        )
-        padded_topk_weights = hidden_states.new_zeros(
-            (dispatch_num_tokens, top_k), dtype=torch.float32
-        )
-        if config.fold_routed_scaling_in_pre_dispatch:
-            num_experts_per_rank = num_experts // moe_ep_group.world_size
-            dummy_expert_base = moe_ep_group.rank_in_group * num_experts_per_rank
-            dummy_expert_ids = torch.arange(
-                dummy_expert_base,
-                dummy_expert_base + top_k,
-                device=hidden_states.device,
-                dtype=torch.int32,
-            )
-            padded_topk_ids[num_tokens:, :].copy_(dummy_expert_ids)
-        if num_tokens > 0:
-            padded_topk_ids[:num_tokens].copy_(topk_ids_in)
-            padded_topk_weights[:num_tokens].copy_(topk_weights_in)
-        topk_ids_in = padded_topk_ids
-        topk_weights_in = padded_topk_weights
-
-    fused_routed_scaling = False
-
-    if config.fold_routed_scaling_in_pre_dispatch:
-        if moe.experts.should_fuse_routed_scaling_factor_in_topk:
-            scale = 1.0
-        else:
-            scale = float(moe.routed_scaling_factor)
-            fused_routed_scaling = True
-        mega_moe_pre_dispatch_sm90(
-            dispatch_hidden_states,
-            topk_ids_in,
-            topk_weights_in,
-            buf.x,
-            buf.x_sf,
-            buf.topk_idx,
-            buf.topk_weights,
-            routed_scaling_factor=scale,
-            quant_group_size=config.pre_dispatch_group_size,
-        )
-    elif envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_USE_FP4_ACTS.get():
-        # FP4 path goes through DeepGEMM's mega_moe_pre_dispatch which
-        # handles the E2M1 packing variant. The jit implementation
-        # only emits FP8.
-        deep_gemm.mega_moe_pre_dispatch(
-            dispatch_hidden_states,
-            topk_ids_in,
-            topk_weights_in,
-            buf.x,
-            buf.x_sf,
-            buf.topk_idx,
-            buf.topk_weights,
-            num_tokens=dispatch_num_tokens,
-            group_size=config.pre_dispatch_group_size,
-            use_fp4_acts=True,
-        )
-    else:
-        mega_moe_pre_dispatch(
-            dispatch_hidden_states,
-            topk_ids_in,
-            topk_weights_in,
-            buf.x,
-            buf.x_sf,
-            buf.topk_idx,
-            buf.topk_weights,
-            quant_group_size=config.pre_dispatch_group_size,
-        )
-
-    y_num_tokens = (
-        effective_num_tokens if config.use_dp_max_tokens else max(num_tokens, 1)
-    )
-    y = torch.empty(
-        (y_num_tokens, hidden_size),
-        dtype=torch.bfloat16,
-        device=hidden_states.device,
-    )
-    swiglu_limit = getattr(moe.config, "swiglu_limit", None)
-    if config.name == _SM90_MXFP4_CONFIG.name:
-        # mxfp4_mega_moe has no recipe/activation kwargs (SwiGLU-only).
-        deep_gemm.mxfp4_mega_moe(
-            y,
-            moe.experts.mega_l1_weights,
-            moe.experts.mega_l2_weights,
-            buf,
-            activation_clamp=swiglu_limit,
-            fast_math=True,
-        )
-    else:
-        getattr(deep_gemm, config.deep_gemm_entry)(
-            y,
-            moe.experts.mega_l1_weights,
-            moe.experts.mega_l2_weights,
-            buf,
-            recipe=config.run_recipe,
-            activation="swiglu",
-            activation_clamp=swiglu_limit,
-            fast_math=True,
-        )
-    y = y[:num_tokens]
-
-    if (
-        not moe.experts.should_fuse_routed_scaling_factor_in_topk
-        and not fused_routed_scaling
-    ):
-        y.mul_(moe.routed_scaling_factor)
-    return y
-
-
 def _run_sm120_routed(
-    moe: "DeepseekV2MoE",
+    moe: DeepseekV2MoE,
     hidden_states: torch.Tensor,
     topk_ids: Optional[torch.Tensor],
     topk_weights: Optional[torch.Tensor],
     effective_num_tokens: int,
+    routed_scaling_factor: float = 1.0,
 ) -> torch.Tensor:
     import deep_gemm
 
     from sglang.kernels.ops.quantization.fp8_kernel import (
-        sglang_per_token_group_quant_fp8_ue8m0,
+        sglang_per_token_group_quant_fp8,
     )
-    from sglang.srt.distributed.parallel_state import get_moe_ep_group
+    from sglang.srt.runtime_context import get_parallel
 
     num_tokens, hidden_size = hidden_states.shape
     top_k = moe.config.num_experts_per_tok
-    if not num_tokens <= effective_num_tokens <= 8192:
+    if not num_tokens <= effective_num_tokens <= _SM120_MAX_TOKENS_PER_RANK:
         raise ValueError(
             "SM120 MegaMoE effective token count must be in "
-            f"[{num_tokens}, 8192], got {effective_num_tokens}"
+            f"[{num_tokens}, {_SM120_MAX_TOKENS_PER_RANK}], "
+            f"got {effective_num_tokens}"
         )
 
     use_flashinfer = _sm120_flashinfer_enabled()
@@ -686,6 +926,7 @@ def _run_sm120_routed(
         launch_topk_ids = topk_ids.to(dtype=torch.int64).contiguous()
         launch_topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
     else:
+        # The DeepGEMM routed kernel launches every rank on the same row count.
         launch_hidden_states = hidden_states.new_zeros(
             (effective_num_tokens, hidden_size)
         )
@@ -704,15 +945,16 @@ def _run_sm120_routed(
         if num_tokens > 0:
             assert topk_ids is not None and topk_weights is not None
             launch_topk_ids[:num_tokens].copy_(topk_ids.to(dtype=torch.int64))
-            launch_topk_weights[:num_tokens].copy_(
-                topk_weights.to(dtype=torch.float32)
-            )
+            launch_topk_weights[:num_tokens].copy_(topk_weights.to(dtype=torch.float32))
 
-    x, x_scales = sglang_per_token_group_quant_fp8_ue8m0(
+    x, x_scales = sglang_per_token_group_quant_fp8(
         launch_hidden_states.contiguous(),
         group_size=32,
+        column_major_scales=True,
+        scale_tma_aligned=True,
+        scale_ue8m0=True,
     )
-    ep_group = get_moe_ep_group().device_group
+    ep_group = get_parallel().moe_ep_group.device_group
     if use_flashinfer:
         from sglang.srt.layers.moe.sm120_flashinfer_moe import run
 
@@ -725,39 +967,67 @@ def _run_sm120_routed(
             launch_topk_weights,
             effective_num_tokens,
         )[:num_tokens]
-        if not moe.experts.should_fuse_routed_scaling_factor_in_topk:
-            y.mul_(moe.routed_scaling_factor)
-        return y
-    session, workspace = _get_sm120_routed_moe_state(ep_group)
-    # Align DP ranks before the collective GIN launch.
-    torch.distributed.barrier(
-        group=ep_group,
-        device_ids=[hidden_states.device.index],
-    )
-    torch.cuda.synchronize(hidden_states.device)
-    y = deep_gemm.fp8_fp4_routed_moe_sm120(
-        session,
-        workspace,
-        x.contiguous(),
-        x_scales.contiguous(),
-        launch_topk_ids,
-        launch_topk_weights,
-        moe.experts.mega_l1_weights,
-        moe.experts.mega_l2_weights,
-    )[:num_tokens]
-    if not moe.experts.should_fuse_routed_scaling_factor_in_topk:
-        y.mul_(moe.routed_scaling_factor)
+    else:
+        session, workspace = _get_sm120_routed_moe_state(ep_group)
+        # Align DP ranks before the collective GIN launch.
+        torch.distributed.barrier(
+            group=ep_group,
+            device_ids=[hidden_states.device.index],
+        )
+        torch.cuda.synchronize(hidden_states.device)
+        y = deep_gemm.fp8_fp4_routed_moe_sm120(
+            session,
+            workspace,
+            x.contiguous(),
+            x_scales.contiguous(),
+            launch_topk_ids,
+            launch_topk_weights,
+            moe.experts.mega_l1_weights,
+            moe.experts.mega_l2_weights,
+        )[:num_tokens]
+    if routed_scaling_factor != 1.0:
+        y.mul_(routed_scaling_factor)
     return y
 
 
-def _interleave_l1_weight_only(weight: torch.Tensor, gran: int = 8) -> torch.Tensor:
-    num_groups, n, *rest = weight.shape
+def _interleave_mega_moe_gate_up(t: torch.Tensor, gran: int = 8) -> torch.Tensor:
+    # Match DeepGEMM's L1 gate/up layouts. FP8 activations use contiguous
+    # gran-8 chunks; packed MXFP4 activations use even/odd gran-16 chunks.
+    num_groups, n, *rest = t.shape
     half = n // 2
-    gate = weight[:, :half].reshape(num_groups, half // gran, gran, *rest)
-    up = weight[:, half:].reshape(num_groups, half // gran, gran, *rest)
-    return torch.empty_like(weight).copy_(
-        torch.stack([gate, up], dim=2).reshape(num_groups, n, *rest)
+    gate = t[:, :half].reshape(num_groups, half // gran, gran, *rest)
+    up = t[:, half:].reshape(num_groups, half // gran, gran, *rest)
+    if gran == 16:
+        result = torch.cat(
+            [gate[:, :, 0::2], up[:, :, 0::2], gate[:, :, 1::2], up[:, :, 1::2]],
+            dim=2,
+        ).reshape(num_groups, n, *rest)
+    else:
+        result = torch.stack([gate, up], dim=2).reshape(num_groups, n, *rest)
+    return torch.empty_like(t).copy_(result)
+
+
+def _transpose_mega_moe_sf_for_utccp(sf: torch.Tensor) -> torch.Tensor:
+    num_groups, mn, packed_sf_k = sf.shape
+    assert sf.dtype == torch.int and mn % 128 == 0
+    result = (
+        sf.reshape(num_groups, -1, 4, 32, packed_sf_k)
+        .transpose(2, 3)
+        .reshape(num_groups, mn, packed_sf_k)
     )
+    return torch.empty_like(sf).copy_(result)
+
+
+def _mega_moe_sf_as_fp32(sf: torch.Tensor) -> torch.Tensor:
+    """Scale factor as fp32 multipliers, whatever form the quantizer left it in.
+
+    MXFP4 experts carry fp32 per-32 scales; MXFP8 experts carry UE8M0 exponent
+    bytes (``format_ue8m0``), which `transform_sf_into_required_layout` takes as
+    fp32 powers of two.
+    """
+    if sf.dtype == torch.uint8:
+        return (sf.to(torch.int32) << 23).view(torch.float32)
+    return sf
 
 
 def _transform_sm120_weight_scales(
@@ -771,7 +1041,7 @@ def _transform_sm120_weight_scales(
     from deep_gemm import transform_sf_into_required_layout
 
     if interleave_gate_up:
-        scales = _interleave_l1_weight_only(scales)
+        scales = _interleave_mega_moe_gate_up(scales)
     transformed = transform_sf_into_required_layout(
         scales.contiguous(),
         mn=mn,
@@ -790,103 +1060,22 @@ def _transform_sm120_weight_scales(
     return transformed
 
 
-def _interleave_mega_moe_gate_up(t: torch.Tensor, gran: int = 8) -> torch.Tensor:
-    # Match DeepGEMM's L1 gate/up layout:
-    # [gate: 0..7, up: 0..7, gate: 8..15, up: 8..15, ...].
-    num_groups, n, *rest = t.shape
-    half = n // 2
-    gate = t[:, :half].reshape(num_groups, half // gran, gran, *rest)
-    up = t[:, half:].reshape(num_groups, half // gran, gran, *rest)
-    result = torch.stack([gate, up], dim=2).reshape(num_groups, n, *rest)
-    return torch.empty_like(t).copy_(result)
-
-
-def _interleave_mega_moe_l1_weights(
-    l1_weights: tuple[torch.Tensor, torch.Tensor],
-) -> tuple[torch.Tensor, torch.Tensor]:
-    return (
-        _interleave_mega_moe_gate_up(l1_weights[0]),
-        _interleave_mega_moe_gate_up(l1_weights[1]),
-    )
-
-
-def _transpose_mega_moe_sf_for_utccp(sf: torch.Tensor) -> torch.Tensor:
-    num_groups, mn, packed_sf_k = sf.shape
-    assert sf.dtype == torch.int and mn % 128 == 0
-    result = (
-        sf.reshape(num_groups, -1, 4, 32, packed_sf_k)
-        .transpose(2, 3)
-        .reshape(num_groups, mn, packed_sf_k)
-    )
-    return torch.empty_like(sf).copy_(result)
-
-
-def _repack_sequential_nibbles_to_marlin(packed: torch.Tensor) -> torch.Tensor:
-    # Checkpoint nibbles are sequentially packed; DeepGEMM's dequant expects
-    # quantize_to_mxfp4's Marlin chunk-of-8 permutation instead.
-    *outer_shape, half_k = packed.shape
-    assert half_k % 4 == 0
-    lo = packed & 0xF
-    hi = (packed >> 4) & 0xF
-    nibbles = torch.empty(*outer_shape, half_k * 2, dtype=torch.uint8, device=packed.device)
-    nibbles.view(*outer_shape, half_k, 2)[..., 0] = lo
-    nibbles.view(*outer_shape, half_k, 2)[..., 1] = hi
-    chunks = nibbles.view(*outer_shape, half_k * 2 // 8, 8)
-    return (
-        (chunks[..., 4:8] | (chunks[..., 0:4] << 4))
-        .to(torch.uint8)
-        .view(*outer_shape, half_k)
-        .contiguous()
-    )
-
-
-def build_mega_moe_experts_weights(experts) -> bool:
-    from deep_gemm import (
-        transform_sf_into_required_layout,
-        transform_weights_for_mega_moe,
-    )
-
+def _build_sm120_mega_moe_experts_weights(experts) -> None:
     if getattr(experts, "_mega_moe_weights_built", False):
-        return _get_built_mega_moe_arch_config(experts) is not None
-
+        return
     w13 = experts.w13_weight.data
     w13_sf_fp32 = experts.w13_weight_scale_inv.data
     w2 = experts.w2_weight.data
     w2_sf_fp32 = experts.w2_weight_scale_inv.data
-    config = _select_mega_moe_arch_config(w13, w2)
-    if config is None:
-        return False
-
-    if config.name == _SM90_MXFP4_CONFIG.name:
-        # MXFP4's group-32 E8M0 scales need the raw packed/E8M0-byte
-        # transform, not the generic fp8/nvfp4 path below.
-        from deep_gemm import transform_mxfp4_weights_for_mega_moe_sm90
-
-        # Re-encode fp32 back to the E8M0 byte before viewing as uint8.
-        w13_sf_e8m0 = w13_sf_fp32.to(torch.float8_e8m0fnu)
-        w2_sf_e8m0 = w2_sf_fp32.to(torch.float8_e8m0fnu)
-
-        w13_marlin = _repack_sequential_nibbles_to_marlin(w13.view(torch.uint8))
-        w2_marlin = _repack_sequential_nibbles_to_marlin(w2.view(torch.uint8))
-        l1_weights, l2_weights = transform_mxfp4_weights_for_mega_moe_sm90(
-            (w13_marlin, w13_sf_e8m0.view(torch.uint8)),
-            (w2_marlin, w2_sf_e8m0.view(torch.uint8)),
-        )
-        experts.mega_l1_weights = l1_weights
-        experts.mega_l2_weights = l2_weights
-        experts._mega_moe_arch = config.name
-        experts._mega_moe_weights_built = True
-        return True
+    # Only packed E2M1 (MXFP4) experts have an SM120 routed kernel; anything else
+    # keeps its weights and runs the regular MoE path.
+    if w13.dtype != torch.int8 or w2.dtype != torch.int8:
+        return
 
     num_groups, n1, half_k1 = w13.shape
     _, n2, half_k2 = w2.shape
-
-    # FP4 weights are packed as int8 and have last dim K//2; FP8 weights use K.
-    k_factor = 2 if config.fp4_weight_packed else 1
-    k1 = half_k1 * k_factor
-    k2 = half_k2 * k_factor
-
-    if config.uses_sm120_routed_api and (
+    k1, k2 = half_k1 * 2, half_k2 * 2
+    if (
         num_groups not in (32, 64)
         or (n1, k1) != (4096, 4096)
         or (n2, k2) != (4096, 2048)
@@ -897,132 +1086,194 @@ def build_mega_moe_experts_weights(experts) -> bool:
             "W2=[local_experts,4096,2048]); got "
             f"W1=[{num_groups},{n1},{k1}], W2=[{num_groups},{n2},{k2}]"
         )
+    for name, sf, n, k in (("w13", w13_sf_fp32, n1, k1), ("w2", w2_sf_fp32, n2, k2)):
+        # Recipe (1, 32): one scale per output row and per 32 K elements.
+        assert tuple(sf.shape[1:]) == (n, k // 32), (
+            f"{name} scale shape mismatch: got {tuple(sf.shape)}, expected "
+            f"[{num_groups}, {n}, {k // 32}]"
+        )
+    if not _deep_gemm_has_sm120_routed_moe():
+        raise RuntimeError(
+            "SM120 MegaMoE requires a DeepGEMM build with the routed-MoE API"
+        )
 
-    scale_group_mn, scale_group_k = config.scale_recipe
-    assert k1 % scale_group_k == 0 and k2 % scale_group_k == 0, (
-        f"invalid mega-moe K/group_size: k1={k1}, k2={k2}, "
-        f"group_k={scale_group_k}"
+    experts.w13_weight.data = _interleave_mega_moe_gate_up(w13)
+    experts.w13_weight_scale_inv.data = _transform_sm120_weight_scales(
+        w13_sf_fp32, mn=n1, k=k1, num_groups=num_groups, interleave_gate_up=True
     )
-    expected_n_groups_1 = (n1 + scale_group_mn - 1) // scale_group_mn
-    expected_n_groups_2 = (n2 + scale_group_mn - 1) // scale_group_mn
-    expected_k_groups_1 = k1 // scale_group_k
-    expected_k_groups_2 = k2 // scale_group_k
-    assert w13_sf_fp32.shape[1] == expected_n_groups_1, (
-        f"w13 scale N groups mismatch: got {w13_sf_fp32.shape[1]}, "
-        f"expected {expected_n_groups_1} (n1={n1}, group_mn={scale_group_mn})"
+    experts.w2_weight_scale_inv.data = _transform_sm120_weight_scales(
+        w2_sf_fp32, mn=n2, k=k2, num_groups=num_groups
     )
-    assert w2_sf_fp32.shape[1] == expected_n_groups_2, (
-        f"w2 scale N groups mismatch: got {w2_sf_fp32.shape[1]}, "
-        f"expected {expected_n_groups_2} (n2={n2}, group_mn={scale_group_mn})"
+    experts.w13_weight_scale_inv.format_ue8m0 = True
+    experts.w2_weight_scale_inv.format_ue8m0 = True
+    experts.mega_l1_weights = (
+        experts.w13_weight.data,
+        experts.w13_weight_scale_inv.data,
     )
-    assert w13_sf_fp32.shape[2] == expected_k_groups_1, (
-        f"w13 scale K groups mismatch: got {w13_sf_fp32.shape[2]}, "
-        f"expected {expected_k_groups_1} (k1={k1}, group_k={scale_group_k})"
+    experts.mega_l2_weights = (
+        experts.w2_weight.data,
+        experts.w2_weight_scale_inv.data,
     )
-    assert w2_sf_fp32.shape[2] == expected_k_groups_2, (
-        f"w2 scale K groups mismatch: got {w2_sf_fp32.shape[2]}, "
-        f"expected {expected_k_groups_2} (k2={k2}, group_k={scale_group_k})"
-    )
-
-    fix_mega_moe_memory = envs.SGLANG_OPT_FIX_MEGA_MOE_MEMORY.get()
-    if config.uses_sm120_routed_api:
-        if not _deep_gemm_supports_mega_moe_config(config):
-            raise RuntimeError(
-                "SM120 MegaMoE requires a DeepGEMM build with the routed-MoE API"
-            )
-        w13_interleaved = _interleave_l1_weight_only(w13)
-        w13_sf = _transform_sm120_weight_scales(
-            w13_sf_fp32,
-            mn=n1,
-            k=k1,
-            num_groups=num_groups,
-            interleave_gate_up=True,
-        )
-        w2_sf = _transform_sm120_weight_scales(
-            w2_sf_fp32,
-            mn=n2,
-            k=k2,
-            num_groups=num_groups,
-        )
-        experts.w13_weight.data = w13_interleaved
-        experts.w13_weight_scale_inv.data = w13_sf
-        experts.w2_weight_scale_inv.data = w2_sf
-        experts.w13_weight_scale_inv.format_ue8m0 = True
-        experts.w2_weight_scale_inv.format_ue8m0 = True
-        experts.mega_l1_weights = (
-            experts.w13_weight.data,
-            experts.w13_weight_scale_inv.data,
-        )
-        experts.mega_l2_weights = (
-            experts.w2_weight.data,
-            experts.w2_weight_scale_inv.data,
-        )
-    elif fix_mega_moe_memory and config.name == _SM90_FP8_CONFIG.name:
-        # SM90 shares both fp8 weights and block-(128, 128) FP32 scales with the
-        # DeepEP grouped-GEMM path. SM90 has no UTCCP scale transpose, and its
-        # scale tensors stay in checkpoint layout.
-        w13_interleaved = _interleave_l1_weight_only(w13)
-        experts.w13_weight.data = w13_interleaved
-        experts.mega_l1_weights = (
-            experts.w13_weight.data,
-            experts.w13_weight_scale_inv.data,
-        )
-        experts.mega_l2_weights = (
-            experts.w2_weight.data,
-            experts.w2_weight_scale_inv.data,
-        )
-    else:
-        w13_sf = transform_sf_into_required_layout(
-            w13_sf_fp32,
-            mn=n1,
-            k=k1,
-            recipe=config.scale_recipe,
-            num_groups=num_groups,
-            disable_ue8m0_cast=config.uses_raw_fp32_scales,
-        )
-        w2_sf = transform_sf_into_required_layout(
-            w2_sf_fp32,
-            mn=n2,
-            k=k2,
-            recipe=config.scale_recipe,
-            num_groups=num_groups,
-            disable_ue8m0_cast=config.uses_raw_fp32_scales,
-        )
-
-        if fix_mega_moe_memory and config.name == _SM100_FP8_FP4_CONFIG.name:
-            from deep_gemm.mega import _interleave_l1_weights, _transpose_sf_for_utccp
-
-            # Build the interleaved L1 weight + scale once; share the weight buffer
-            # between `w13_weight.data` (normal deep-ep path) and `mega_l1_weights[0]`
-            # (mega moe path). Mega moe additionally needs a UTCCP-transposed scale;
-            # the deep-ep path consumes the non-transposed interleaved scale and a
-            # swizzle-aware activation kernel. L2 weight is untouched by the mega
-            # transform, so the existing `w2_weight.data` is shared directly.
-            w13_interleaved, w13_sf_interleaved = _interleave_l1_weights(
-                (w13, w13_sf)
-            )
-            w13_sf_utccp = _transpose_sf_for_utccp(w13_sf_interleaved)
-            w2_sf_utccp = _transpose_sf_for_utccp(w2_sf)
-
-            experts.w13_weight.data = w13_interleaved
-            experts.w13_weight_scale_inv.data = w13_sf_interleaved
-            experts.w2_weight_scale_inv.data = w2_sf
-            experts.w13_weight_scale_inv.format_ue8m0 = True
-            experts.w2_weight_scale_inv.format_ue8m0 = True
-
-            experts.mega_l1_weights = (experts.w13_weight.data, w13_sf_utccp)
-            experts.mega_l2_weights = (experts.w2_weight.data, w2_sf_utccp)
-        else:
-            transform_fn = transform_weights_for_mega_moe
-            if config.name == _SM90_FP8_CONFIG.name:
-                from deep_gemm import transform_weights_for_mega_moe_sm90
-
-                transform_fn = transform_weights_for_mega_moe_sm90
-
-            l1_pair, l2_pair = transform_fn((w13, w13_sf), (w2, w2_sf))
-            experts.mega_l1_weights = l1_pair
-            experts.mega_l2_weights = l2_pair
-
-    experts._mega_moe_arch = config.name
+    experts._mega_moe_sm120_routed = True
     experts._mega_moe_weights_built = True
-    return True
+
+
+def build_mega_moe_experts_weights(experts) -> None:
+    if _use_amd_flydsl_mega_moe():
+        from sglang.srt.layers.moe.mega_moe_flydsl import (
+            build_mega_moe_experts_weights as build_flydsl_mega_moe_weights,
+        )
+
+        build_flydsl_mega_moe_weights(experts)
+        return
+
+    if _device_sm == 120:
+        _build_sm120_mega_moe_experts_weights(experts)
+        return
+
+    from deep_gemm import (
+        transform_sf_into_required_layout,
+    )
+
+    if getattr(experts, "_mega_moe_weights_built", False):
+        return
+
+    mma_type = _mega_moe_mma_type(experts)
+    w13 = experts.w13_weight.data
+    w13_sf_fp32 = _mega_moe_sf_as_fp32(experts.w13_weight_scale_inv.data)
+    w2 = experts.w2_weight.data
+    w2_sf_fp32 = _mega_moe_sf_as_fp32(experts.w2_weight_scale_inv.data)
+
+    num_groups, n1, packed_k1 = w13.shape
+    # Packed E2M1 weights hold two K elements per byte; E4M3 holds one.
+    k1 = packed_k1 * (1 if mma_type == "fp8xfp8" else 2)
+    check_mega_moe_shapes(hidden=k1, intermediate=n1 // 2, mma_type=mma_type)
+    _, n2, packed_k2 = w2.shape
+    k2 = packed_k2 * (1 if mma_type == "fp8xfp8" else 2)
+
+    w13_sf = transform_sf_into_required_layout(
+        w13_sf_fp32,
+        mn=n1,
+        k=k1,
+        recipe=(1, 32),
+        num_groups=num_groups,
+        disable_ue8m0_cast=False,
+    )
+    w2_sf = transform_sf_into_required_layout(
+        w2_sf_fp32,
+        mn=n2,
+        k=k2,
+        recipe=(1, 32),
+        num_groups=num_groups,
+        disable_ue8m0_cast=False,
+    )
+
+    # Build the interleaved L1 weight + scale once; share the weight buffer
+    # between `w13_weight.data` (normal deep-ep path) and `mega_l1_weights[0]`
+    # (mega moe path). Mega moe additionally needs a UTCCP-transposed scale;
+    # the deep-ep path consumes the non-transposed interleaved scale and a
+    # swizzle-aware activation kernel. L2 weight is untouched by the mega
+    # transform, so the existing `w2_weight.data` is shared directly.
+    gran = 16 if mma_type == "mxf4xmxf4" else 8
+    w13_sf_interleaved = _interleave_mega_moe_gate_up(w13_sf, gran=gran)
+    w13_sf_utccp = _transpose_mega_moe_sf_for_utccp(w13_sf_interleaved)
+    w2_sf_utccp = _transpose_mega_moe_sf_for_utccp(w2_sf)
+    w13_interleaved = _interleave_mega_moe_gate_up(w13, gran=gran)
+
+    localize = _is_mega_moe_localization_enabled()
+    mega_l1, mega_l2 = w13_interleaved, w2
+    if localize:
+        import deep_gemm
+
+        # (domains, experts, N / domains, K) for the kernel; the parameters get the
+        # expert-major view of the same memory.
+        mega_l1, mega_l2 = deep_gemm.localize(mega_l1), deep_gemm.localize(mega_l2)
+        w13_interleaved, w2 = mega_l1.transpose(0, 1), mega_l2.transpose(0, 1)
+        experts._mega_moe_weights_localized = True
+
+    experts.w13_weight.data = w13_interleaved
+    experts.w2_weight.data = w2
+    experts.w13_weight_scale_inv.data = w13_sf_interleaved
+    experts.w2_weight_scale_inv.data = w2_sf
+    experts.w13_weight_scale_inv.format_ue8m0 = True
+    experts.w2_weight_scale_inv.format_ue8m0 = True
+
+    experts.mega_l1_weights = (mega_l1, w13_sf_utccp)
+    experts.mega_l2_weights = (mega_l2, w2_sf_utccp)
+    # EPLB moves each expert's slice of every parameter, so the UTCCP copies
+    # move with the scales they are transposed from.
+    experts.register_parameter(
+        "mega_w13_weight_scale_utccp",
+        torch.nn.Parameter(w13_sf_utccp, requires_grad=False),
+    )
+    experts.register_parameter(
+        "mega_w2_weight_scale_utccp",
+        torch.nn.Parameter(w2_sf_utccp, requires_grad=False),
+    )
+
+    experts._mega_moe_weights_built = True
+    if localize:
+        del w13, w13_sf, w13_sf_fp32, w2_sf_fp32
+        torch.cuda.empty_cache()
+
+
+def build_mega_moe_shared_weights(
+    shared_experts,
+) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
+    from deep_gemm import transform_weights_for_mega_moe
+
+    gate_up_proj, down_proj = shared_experts.gate_up_proj, shared_experts.down_proj
+    # L1 is copied interleaved (2*moe_intermediate*hidden FP8 bytes per layer).
+    # Without localization the original stays for the forward_normal fallback
+    # above the token cap; with it, both originals are freed below.
+    l1, l2 = transform_weights_for_mega_moe(
+        (gate_up_proj.weight.data, _transform_mega_moe_shared_sf(gate_up_proj)),
+        (down_proj.weight.data, _transform_mega_moe_shared_sf(down_proj)),
+    )
+    if _is_mega_moe_localization_enabled():
+        import deep_gemm
+
+        l1 = (deep_gemm.localize(l1[0]), l1[1])
+        l2 = (deep_gemm.localize(l2[0]), l2[1])
+        gate_up_proj.weight.data = gate_up_proj.weight.data.new_empty(0)
+        down_proj.weight.data = down_proj.weight.data.new_empty(0)
+        torch.cuda.empty_cache()
+    return l1, l2
+
+
+def _is_mega_moe_localization_enabled() -> bool:
+    return envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE.get() and _device_sm in [
+        100,
+        103,
+        107,
+    ]
+
+
+def _transform_mega_moe_shared_sf(linear) -> torch.Tensor:
+    from deep_gemm import transform_sf_into_required_layout
+
+    from sglang.srt.layers.quantization.fp8_utils import inverse_transform_scale_ue8m0
+
+    n, k = linear.weight.shape
+    sf = linear.weight_scale_inv.data
+    if sf.dtype == torch.int32:
+        # Requantized for the DeepGEMM linear runner.
+        sf = inverse_transform_scale_ue8m0(sf, mn=n)[:, : k // 128]
+        block_m, block_k = 128, 128
+    else:
+        block_m, block_k = linear.quant_method.quant_config.weight_block_size
+    sf = sf.repeat_interleave(block_k // 32, dim=-1)
+    if block_m == 128:
+        return transform_sf_into_required_layout(
+            sf, mn=n, k=k, recipe=(128, 32), disable_ue8m0_cast=False
+        )
+    if block_m != 1:
+        sf = sf.repeat_interleave(block_m, dim=0)
+    return transform_sf_into_required_layout(
+        sf.unsqueeze(0).contiguous(),
+        mn=n,
+        k=k,
+        recipe=(1, 32),
+        num_groups=1,
+        disable_ue8m0_cast=False,
+    ).squeeze(0)

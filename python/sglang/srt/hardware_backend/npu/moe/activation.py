@@ -7,7 +7,6 @@ import torch.nn.functional as F
 from sglang.srt.distributed.communication_op import (
     tensor_model_parallel_all_gather,
 )
-from sglang.srt.layers.activation import GeluAndMul
 from sglang.srt.runtime_context import get_parallel
 
 
@@ -27,6 +26,19 @@ class BaseActivation(ABC):
 class NPUSwiglu(BaseActivation):
     def _apply_activation(self, hidden_states: torch.Tensor):
         return torch.ops.npu.npu_swiglu(hidden_states), None
+
+
+class NPUSwigluWithLimit(BaseActivation):
+    """Clip gate/up before SiLU, keeping the floating output dtype."""
+
+    def __init__(self, limit: float):
+        self.limit = float(limit)
+
+    def _apply_activation(self, hidden_states: torch.Tensor):
+        gate, up = hidden_states.float().chunk(2, dim=-1)
+        gate = gate.clamp(max=self.limit)
+        up = up.clamp(min=-self.limit, max=self.limit)
+        return (F.silu(gate) * up).to(hidden_states.dtype), None
 
 
 class NPUSwigluQuant(BaseActivation):
@@ -81,13 +93,11 @@ class NPUSwigluDeepEPKernel(BaseActivation):
         self.limit = limit
         self._use_oai = alpha is not None and limit is not None
         if self._use_oai:
-            from sgl_kernel_npu.activation.swiglu_oai_quant import (
-                swiglu_oai_quant,
-            )
+            from sgl_kernel_npu.operators.activation import swiglu_oai_quant
 
             self._kernel = swiglu_oai_quant
         else:
-            from sgl_kernel_npu.activation.swiglu_quant import swiglu_quant
+            from sgl_kernel_npu.operators.activation import swiglu_quant
 
             self._kernel = swiglu_quant
 
@@ -125,7 +135,7 @@ class NPUSitu(BaseActivation):
         beta: float = 4.0,
         linear_beta: Optional[float] = 25.0,
     ):
-        from sgl_kernel_npu.activation.situ import situ
+        from sgl_kernel_npu.operators.activation import situ
 
         self.situ = situ
         self.need_quant = need_quant
@@ -148,8 +158,35 @@ class NPUSitu(BaseActivation):
         )
 
 
+class NPUSituMXFP8Quant(BaseActivation):
+    """Ascend 950 AscendC grouped SiTU with valid-row MXFP8 quantization."""
+
+    def __init__(self, *, beta: float = 4.0, linear_beta: float = 25.0):
+        from sgl_kernel_npu.operators.activation import situ_mxfp8_quant
+
+        self.situ_mxfp8_quant = situ_mxfp8_quant
+        self.beta = float(beta)
+        self.linear_beta = float(linear_beta)
+
+    def _apply_activation(
+        self,
+        hidden_states: torch.Tensor,
+        group_list: torch.Tensor,
+        group_list_type: int,
+    ):
+        return self.situ_mxfp8_quant(
+            hidden_states,
+            group_list,
+            group_list_type,
+            beta=self.beta,
+            linear_beta=self.linear_beta,
+        )
+
+
 class NPUGeluAndMul(BaseActivation):
     def __init__(self):
+        from sglang.srt.layers.activation import GeluAndMul
+
         self._gelu = GeluAndMul()
 
     def _apply_activation(self, hidden_states: torch.Tensor):
@@ -158,9 +195,9 @@ class NPUGeluAndMul(BaseActivation):
 
 class NPUSwigluOAI(BaseActivation):
     def __init__(self, moe_runner_config=None):
-        from sgl_kernel_npu.activation.swiglu_oai import swiglu_oai_triton
+        from sgl_kernel_npu.operators.activation import swiglu_oai
 
-        self._kernel = swiglu_oai_triton
+        self._kernel = swiglu_oai
         self._moe_runner_config = moe_runner_config
 
     def _apply_activation(self, hidden_states: torch.Tensor):
@@ -199,6 +236,37 @@ class NPUSwigluStepAndMul(BaseActivation):
         gate = F.silu(gate).clamp(max=limit)
         up = up.clamp(min=-limit, max=limit)
         return gate * up
+
+
+class NPUSwigluMxfp8Quant(BaseActivation):
+    """DeepSeek-V4 grouped SwiGLU with MXFP8 requantization for GMM2."""
+
+    def __init__(self, limit: float):
+        self._limit = float(limit)
+
+    def _apply_activation(
+        self,
+        hidden_states: torch.Tensor,
+        group_list: torch.Tensor,
+        group_list_type: int,
+    ):
+        # The op sums the group list as per-expert counts and has no cumulative layout;
+        # a cusum list passed through would silently process the wrong rows.
+        if group_list_type != 1:
+            raise ValueError(
+                "swiglu_group_quant takes a per-expert count group list, got "
+                f"group_list_type={group_list_type}"
+            )
+        from sgl_kernel_npu.operators.activation import swiglu_group_quant
+
+        out, scale, _ = swiglu_group_quant(
+            x=hidden_states,
+            group_index=group_list,
+            quant_mode=2,  # MX: one e8m0 scale per 32-element block
+            group_list_type=0,  # sglang numbers the count layout 1, the op numbers it 0
+            clamp_value=self._limit,
+        )
+        return out, scale
 
 
 # =============================================================================

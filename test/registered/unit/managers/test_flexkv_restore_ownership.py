@@ -1,7 +1,6 @@
 """Exercise the real scheduling methods without loading the GPU serving stack."""
 
 import ast
-import json
 from enum import Enum, auto
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,24 +16,25 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
-def _tracking_key(rid, attempt=0):
-    return json.dumps([rid, attempt], separators=(",", ":"))
-
-
 def _load_method(filename, class_name, method_name, namespace):
     # Execute the complete production method, not a copy of the guard logic.
     path = Path(__file__).resolve().parents[4] / "python/sglang/srt/managers" / filename
     tree = ast.parse(path.read_text())
-    cls = next(
+    node = next(
         node
         for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == class_name
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name == class_name
     )
-    method = next(
+    method = (
         node
-        for node in cls.body
-        if isinstance(node, ast.FunctionDef) and node.name == method_name
+        if isinstance(node, ast.FunctionDef)
+        else next(
+            item
+            for item in node.body
+            if isinstance(item, ast.FunctionDef) and item.name == method_name
+        )
     )
+    method.decorator_list = []
     module = ast.Module(
         body=[
             ast.ImportFrom(
@@ -48,60 +48,92 @@ def _load_method(filename, class_name, method_name, namespace):
     return namespace[method_name]
 
 
+# The production restore guard, shared by the scheduler and the policy.
+has_uncommitted_restore = _load_method(
+    "schedule_policy.py", "has_uncommitted_restore", "has_uncommitted_restore", {}
+)
+
+
 class AddReqResult(Enum):
     CONTINUE = auto()
     OTHER = auto()
     NO_TOKEN = auto()
+    UNSCHEDULABLE = auto()
 
 
-def _scheduler_case(*, chunked=False, flexkv=False, defer_shared=None):
+class _WaitingQueue(list):
+    def reorder(self, items):
+        self[:] = list(items)
+
+
+def _scheduler_case(*, chunked=False, flexkv=True, defer_shared=None):
     req = SimpleNamespace(
         rid="restore",
         cache_request_handle=CacheRequestHandle("restore", 0),
         init_next_round_input=MagicMock(),
-        mamba_pool_idx=None,
         beam_group=None,
-        kv=SimpleNamespace(),
+        token_indices_to_pool=None,
+        kv=SimpleNamespace(holds_kv=False),
+        time_stats=SimpleNamespace(observe_storage_prefetch_ready=MagicMock()),
     )
     leased = {req.rid}
     cache = SimpleNamespace(
         buffer_pipeline=None,
+        storage_prefetch_retries=None,
         has_uncommitted_restore=lambda r: r.rid in leased,
-        check_hicache_events=MagicMock(),
         check_prefetch_progress=MagicMock(return_value=True),
         pop_prefetch_loaded_span=MagicMock(return_value=(0, None)),
-        pop_prefetch_loaded_tokens=MagicMock(return_value=0),
     )
     if defer_shared is not None:
         cache.should_defer_shared_restore = defer_shared
+    running = SimpleNamespace(reqs=[], batch_is_full=False, is_empty=lambda: True)
     adder = SimpleNamespace(
         can_run_list=[],
+        preempt_list=[],
         rem_chunk_tokens=16,
+        new_chunked_req=None,
+        running_batch=running,
         add_one_req=MagicMock(return_value=AddReqResult.OTHER),
         add_chunked_req=MagicMock(return_value=None),
+        budget_state=lambda: AddReqResult.CONTINUE,
+        should_defer=lambda _req: False,
+    )
+    # The production rule for when a rejected admission may be retried.
+    batch_is_full_after_rejection = _load_method(
+        "schedule_policy.py", "PrefillAdder", "batch_is_full_after_rejection", {}
+    )
+    adder.batch_is_full_after_rejection = lambda r: batch_is_full_after_rejection(
+        adder, r
     )
     scheduler = SimpleNamespace(
         grammar_manager=SimpleNamespace(has_waiting_grammars=lambda: False),
         tree_cache=cache,
         processed_tokens_counter=0,
-        enable_hierarchical_cache=False,
-        enable_unified_cache_external_linker=False,
         enable_priority_preemption=False,
         is_hybrid_swa=False,
-        waiting_queue=[] if chunked else [req],
+        waiting_queue=_WaitingQueue([] if chunked else [req]),
         chunked_req=req if chunked else None,
         min_free_slots_delayer=None,
         get_num_allocatable_reqs=lambda *_args, **_kwargs: 8,
+        get_prefill_adder_class=lambda: (lambda *_args, **_kwargs: adder),
+        _ack_waiting_health_checks=MagicMock(),
+        _maybe_log_schedule_decision=MagicMock(),
+        _drop_unadmitted_match=MagicMock(),
         policy=SimpleNamespace(
-            calc_priority=MagicMock(),
+            _bounded_active=False,
+            poll_storage_prefetches=MagicMock(),
+            calc_priority=lambda queue, *_args, **_kwargs: list(queue),
+            prefill_token_budget=lambda **_kwargs: None,
             shortest_prefill_chunk_limit=MagicMock(return_value=None),
+            can_join_continuing_chunk=lambda _req: True,
         ),
+        disagg_prefill_bootstrap_queue=None,
+        disagg_prefill_transfer_queue=[],
         chunked_prefill_size=16,
         dynamic_chunk_sizer=None,
-        enable_dynamic_chunking=False,
         tp_worker=SimpleNamespace(model_runner=SimpleNamespace(attn_backend=object())),
         page_size=4,
-        token_to_kv_pool_allocator=object(),
+        token_to_kv_pool_allocator=SimpleNamespace(state_slots=None),
         new_token_ratio_tracker=SimpleNamespace(current=0.5),
         max_prefill_tokens=32,
         is_mixed_chunk=False,
@@ -109,9 +141,12 @@ def _scheduler_case(*, chunked=False, flexkv=False, defer_shared=None):
         max_prefill_bs=8,
         max_running_requests=8,
         dllm_config=None,
+        request_retirer=MagicMock(),
+        prefill_launched_reqs=[],
         enable_lora=False,
-        req_to_token_pool=SimpleNamespace(mamba_allocator=None),
         enable_hicache_storage=False,
+        enable_lmcache=False,
+        enable_unified_cache_external_linker=False,
         enable_flexkv=flexkv,
         disaggregation_mode=None,
         truncation_align_size=None,
@@ -121,23 +156,24 @@ def _scheduler_case(*, chunked=False, flexkv=False, defer_shared=None):
         "Scheduler",
         "_get_new_batch_prefill_raw",
         {
-            "PrefillAdder": lambda *_args, **_kwargs: adder,
-            "get_memory": lambda: SimpleNamespace(enable_flexkv=flexkv),
             "get_schedule": lambda: SimpleNamespace(prefill_max_requests=None),
             "TEST_RETRACT": False,
             "AddReqResult": AddReqResult,
             "DisaggregationMode": SimpleNamespace(PREFILL="prefill"),
+            "has_uncommitted_restore": has_uncommitted_restore,
+            "shares_memory": lambda _allocator: False,
+            "move": MagicMock(),
         },
     )
-    running = SimpleNamespace(reqs=[], batch_is_full=False, is_empty=lambda: True)
     return req, leased, adder, lambda: run(scheduler, None, running)
 
 
 def test_idle_flexkv_retries_admission_after_no_token():
-    _, leased, adder, run = _scheduler_case(flexkv=True)
+    _, leased, adder, run = _scheduler_case()
     leased.clear()
     adder.add_one_req.side_effect = [AddReqResult.NO_TOKEN, AddReqResult.OTHER]
     run()
+    assert adder.running_batch.batch_is_full is False
     run()
     assert adder.add_one_req.call_count == 2
 
@@ -156,6 +192,13 @@ def test_scheduler_defers_restore_rematch_then_resumes_after_commit(chunked):
         adder.add_chunked_req.assert_called_once_with(req)
     else:
         adder.add_one_req.assert_called_once()
+
+
+def test_restore_guard_is_inert_without_flexkv():
+    req, _, adder, run = _scheduler_case(flexkv=False)
+    run()
+    req.init_next_round_input.assert_called_once()
+    adder.add_one_req.assert_called_once()
 
 
 def test_admission_cannot_reject_after_allocating_restore_slots():
@@ -202,7 +245,7 @@ def test_priority_matching_preserves_uncommitted_restore(cache_aware):
         cache_request_handle=CacheRequestHandle("restore", 0),
         origin_input_ids=list(range(4)),
         output_ids=[],
-        prefix_indices=list(range(4)),
+        prefix_len=4,
         extra_key=None,
         cache_salt=None,
     )
@@ -212,27 +255,38 @@ def test_priority_matching_preserves_uncommitted_restore(cache_aware):
         has_uncommitted_restore=lambda r: r.rid in leased,
         supports_fast_match_prefix=lambda: True,
     )
+
+    class CacheAwarePolicy(Enum):
+        LPM = auto()
+        SHORTEST_PREFILL_FIRST = auto()
+        UNIBOOST = auto()
+
+    class CacheAgnosticPolicy(Enum):
+        FCFS = auto()
+
+    namespace = {
+        "match_kv_cache": matcher,
+        "has_uncommitted_restore": has_uncommitted_restore,
+        "CacheAwarePolicy": CacheAwarePolicy,
+        "CacheAgnosticPolicy": CacheAgnosticPolicy,
+    }
     if cache_aware:
         policy = SimpleNamespace(tree_cache=cache, waiting_queue_radix_tree=MagicMock())
         run = _load_method(
             "schedule_policy.py",
             "SchedulePolicy",
             "_compute_prefix_matches",
-            {
-                "match_prefix_for_req": matcher,
-                "IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD": 0,
-            },
+            {**namespace, "IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD": 0},
         )
-        invoke = lambda: run(policy, [req], None)
+        invoke = lambda: run(policy, [req], CacheAwarePolicy.LPM)
     else:
-
-        class CacheAgnosticPolicy(Enum):
-            FCFS = auto()
-
         policy = SimpleNamespace(
             tree_cache=cache,
             policy=CacheAgnosticPolicy.FCFS,
+            _bounded_active=False,
+            _bounded_lpm_enabled=False,
             _determine_active_policy=lambda _q: CacheAgnosticPolicy.FCFS,
+            _touch_waiting_prefixes=MagicMock(),
             enable_priority_scheduling=False,
         )
         run = _load_method(
@@ -240,9 +294,8 @@ def test_priority_matching_preserves_uncommitted_restore(cache_aware):
             "SchedulePolicy",
             "calc_priority",
             {
-                "match_prefix_for_req": matcher,
-                "CacheAwarePolicy": type("CacheAwarePolicy", (), {}),
-                "CacheAgnosticPolicy": CacheAgnosticPolicy,
+                **namespace,
+                "WAITING_QUEUE_PREFIX_MATCH_MAX": 128,
                 "get_disagg": lambda: SimpleNamespace(disaggregation_mode=None),
             },
         )

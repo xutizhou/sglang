@@ -5,7 +5,7 @@ from unittest import mock
 
 import torch
 
-from sglang.srt.arg_groups.mega_moe_hook import _check_mega_moe_arch
+from sglang.srt.arg_groups import mega_moe_hook
 from sglang.srt.layers.moe import mega_moe
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -14,42 +14,58 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 class TestMegaMoeArchValidation(CustomTestCase):
+    def _check(self, device_sm, backend="megamoe", **platform):
+        cfg = SimpleNamespace(
+            moe_a2a_backend=backend,
+            enable_two_batch_overlap=False,
+            enable_single_batch_overlap=False,
+        )
+        facts = dict(is_cuda=True, is_sm90=False, is_sm100=False, is_hip=False)
+        facts.update(platform)
+        with (
+            mock.patch.object(mega_moe_hook, "resolving_view", return_value=cfg),
+            mock.patch.object(
+                mega_moe_hook, "get_platform", return_value=SimpleNamespace(**facts)
+            ),
+            mock.patch("sglang.srt.models.deepseek_common.utils._device_sm", device_sm),
+        ):
+            mega_moe_hook.check_mega_moe_compat(object())
 
     def test_supported_arches_allowed(self):
-        for device_sm in (90, 100, 120):
-            _check_mega_moe_arch("megamoe", device_sm)
+        self._check(90, is_sm90=True)
+        self._check(100, is_sm100=True)
+        self._check(120)
 
     def test_unknown_arch_rejected(self):
         for device_sm in (None, 80, 121):
             with self.assertRaises(ValueError):
-                _check_mega_moe_arch("megamoe", device_sm)
+                self._check(device_sm)
 
     def test_other_backends_unaffected(self):
         for backend in ("none", "deepep", "deepep_v2", "flashinfer"):
-            _check_mega_moe_arch(backend, 120)
+            self._check(121, backend=backend)
 
-    def test_sm120_selects_routed_api_only_for_fp4_weights(self):
-        fp4 = torch.empty(1, dtype=torch.int8)
-        fp8 = torch.empty(1, dtype=torch.float8_e4m3fn)
+    def test_sm120_builds_only_fp4_routed_experts(self):
+        def experts(dtype):
+            weight = SimpleNamespace(data=torch.empty((1, 1, 1), dtype=dtype))
+            return SimpleNamespace(
+                w13_weight=weight,
+                w2_weight=weight,
+                w13_weight_scale_inv=SimpleNamespace(data=None),
+                w2_weight_scale_inv=SimpleNamespace(data=None),
+                _mega_moe_weights_built=False,
+            )
+
+        fp8 = experts(torch.float8_e4m3fn)
+        mega_moe._build_sm120_mega_moe_experts_weights(fp8)
+        self.assertFalse(fp8._mega_moe_weights_built)
         with mock.patch.object(mega_moe, "_device_sm", 120):
-            config = mega_moe._select_mega_moe_arch_config(fp4, fp4)
-            self.assertTrue(config.uses_sm120_routed_api)
-            self.assertTrue(config.use_dp_max_tokens)
-            self.assertIsNone(mega_moe._select_mega_moe_arch_config(fp8, fp8))
+            self.assertFalse(mega_moe.is_mega_moe_experts_ready(fp8))
+        # Packed E2M1 experts outside the DeepSeek-V4 layout are rejected.
+        with self.assertRaises(ValueError):
+            mega_moe._build_sm120_mega_moe_experts_weights(experts(torch.int8))
 
-    def test_sm90_fp4_selection_is_preserved(self):
-        fp4 = torch.empty(1, dtype=torch.int8)
-        with mock.patch.object(mega_moe, "_device_sm", 90):
-            config = mega_moe._select_mega_moe_arch_config(fp4, fp4)
-        self.assertEqual(config.name, "sm90_mxfp4")
-        self.assertFalse(config.uses_sm120_routed_api)
-
-    def _sm120_routed_config(self):
-        fp4 = torch.empty(1, dtype=torch.int8)
-        with mock.patch.object(mega_moe, "_device_sm", 120):
-            return mega_moe._select_mega_moe_arch_config(fp4, fp4)
-
-    def _effective(self, config, local, global_counts, cp_size, flashinfer=False):
+    def _effective(self, local, global_counts, cp_size, flashinfer=False):
         with (
             mock.patch.object(
                 mega_moe,
@@ -62,48 +78,49 @@ class TestMegaMoeArchValidation(CustomTestCase):
             mock.patch.object(
                 mega_moe, "_sm120_flashinfer_enabled", return_value=flashinfer
             ),
-            mock.patch.object(
-                mega_moe, "_get_disaggregation_mode_or_none", return_value=None
-            ),
         ):
-            return mega_moe._get_effective_num_tokens(config, local)
+            return mega_moe._get_effective_num_tokens(local)
 
     def test_effective_tokens_use_the_cp_share_under_prefill_cp(self):
         # DSA prefill CP4 with a 16K chunk: the DP-synced count is the whole
         # chunk, each CP rank holds 4096 tokens. Sizing the launch to 16384
         # broke the SM120 routed cap of 8192 tokens per rank.
-        config = self._sm120_routed_config()
-        self.assertEqual(self._effective(config, 4096, [16384], cp_size=4), 4096)
+        self.assertEqual(self._effective(4096, [16384], cp_size=4), 4096)
         # Uneven round-robin shares: the launch covers the largest share.
-        self.assertEqual(self._effective(config, 4097, [16385], cp_size=4), 4097)
-        self.assertEqual(self._effective(config, 4096, [16385], cp_size=4), 4097)
+        self.assertEqual(self._effective(4097, [16385], cp_size=4), 4097)
+        self.assertEqual(self._effective(4096, [16385], cp_size=4), 4097)
 
     def test_effective_tokens_without_cp_keep_the_dp_max(self):
-        config = self._sm120_routed_config()
-        self.assertEqual(self._effective(config, 3000, [6000, 3000], cp_size=1), 6000)
-        self.assertEqual(self._effective(config, 3000, None, cp_size=1), 3000)
+        self.assertEqual(self._effective(3000, [6000, 3000], cp_size=1), 6000)
+        self.assertEqual(self._effective(3000, None, cp_size=1), 3000)
 
     def test_flashinfer_bucket_uses_the_cp_share_under_prefill_cp(self):
-        config = self._sm120_routed_config()
         self.assertEqual(
-            self._effective(config, 2048, [8192], cp_size=4, flashinfer=True), 2048
+            self._effective(2048, [8192], cp_size=4, flashinfer=True), 2048
         )
         self.assertEqual(
-            self._effective(config, 2048, [8192], cp_size=1, flashinfer=True), 8192
+            self._effective(2048, [8192], cp_size=1, flashinfer=True), 8192
         )
         with self.assertRaises(ValueError):
-            self._effective(config, 2049, [8192], cp_size=4, flashinfer=True)
+            self._effective(2049, [8192], cp_size=4, flashinfer=True)
 
     def test_prefill_cp_size_defaults_to_one_without_cp_state(self):
-        with mock.patch.dict(
-            sys.modules, {"sglang.srt.layers.attention.dsa.utils": None}
+        with mock.patch.object(
+            mega_moe, "is_dsa_enable_prefill_cp", side_effect=RuntimeError
         ):
             self.assertEqual(mega_moe._get_prefill_cp_size_or_one(), 1)
-        fake_utils = SimpleNamespace(is_dsa_enable_prefill_cp=lambda: False)
-        with mock.patch.dict(
-            sys.modules, {"sglang.srt.layers.attention.dsa.utils": fake_utils}
+        with mock.patch.object(
+            mega_moe, "is_dsa_enable_prefill_cp", return_value=False
         ):
             self.assertEqual(mega_moe._get_prefill_cp_size_or_one(), 1)
+        with (
+            mock.patch.object(mega_moe, "is_dsa_enable_prefill_cp", return_value=True),
+            mock.patch(
+                "sglang.srt.runtime_context.get_parallel",
+                return_value=SimpleNamespace(attn_cp_size=4),
+            ),
+        ):
+            self.assertEqual(mega_moe._get_prefill_cp_size_or_one(), 4)
 
     def test_sm120_scale_layout_interleaves_gate_up(self):
         scales = (
@@ -174,7 +191,6 @@ class TestMegaMoeArchValidation(CustomTestCase):
         experts = SimpleNamespace(
             mega_l1_weights=object(),
             mega_l2_weights=object(),
-            should_fuse_routed_scaling_factor_in_topk=True,
         )
         moe = SimpleNamespace(
             config=SimpleNamespace(num_experts_per_tok=2),
@@ -196,15 +212,18 @@ class TestMegaMoeArchValidation(CustomTestCase):
             mock.patch.dict(sys.modules, {"deep_gemm": fake_deep_gemm}),
             mock.patch(
                 "sglang.kernels.ops.quantization.fp8_kernel."
-                "sglang_per_token_group_quant_fp8_ue8m0",
+                "sglang_per_token_group_quant_fp8",
                 return_value=(
                     torch.ones((32, 4), dtype=torch.uint8),
                     torch.ones((32, 1), dtype=torch.int32),
                 ),
             ) as quantize,
             mock.patch(
-                "sglang.srt.distributed.parallel_state.get_moe_ep_group",
-                return_value=group,
+                "sglang.srt.runtime_context.get_parallel",
+                return_value=SimpleNamespace(moe_ep_group=group),
+            ),
+            mock.patch.object(
+                mega_moe, "_sm120_flashinfer_enabled", return_value=False
             ),
             mock.patch.object(
                 mega_moe,
@@ -242,6 +261,7 @@ class TestMegaMoeArchValidation(CustomTestCase):
             device_ids=[hidden_states.device.index],
         )
         self.assertEqual(events, ["barrier", "synchronize", "launch"])
+
 
 if __name__ == "__main__":
     unittest.main()

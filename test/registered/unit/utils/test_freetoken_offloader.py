@@ -1,6 +1,6 @@
 import torch
 
-from sglang.srt.utils.offloader import (
+from sglang.srt.layers.offloader import (
     _hook_module_forward_for_offloader_before_forward,
 )
 from sglang.test.ci.ci_register import register_cpu_ci

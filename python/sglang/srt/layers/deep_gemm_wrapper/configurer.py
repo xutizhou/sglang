@@ -1,12 +1,11 @@
 import logging
 
 from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils import (
     get_device_sm,
     is_cuda,
     is_musa,
-    is_sm100_supported,
-    is_sm120_supported,
 )
 
 logger = logging.getLogger(__name__)
@@ -15,38 +14,65 @@ _is_cuda = is_cuda()
 _is_musa = is_musa()
 
 
+def _sm120_deep_gemm_apis_available() -> bool:
+    try:
+        import deep_gemm
+    except (ImportError, OSError, RuntimeError):
+        return False
+    return all(
+        callable(getattr(deep_gemm, name, None))
+        for name in (
+            "fp8_einsum",
+            "m_grouped_fp8_fp4_gemm_nt_contiguous",
+            "transform_sf_into_required_layout",
+        )
+    )
+
+
 def _compute_enable_deep_gemm():
+    if not (_is_cuda or _is_musa):
+        return False
+    if not envs.SGLANG_ENABLE_JIT_DEEPGEMM.get():
+        return False
+
     sm_version = get_device_sm()
     if (_is_cuda and sm_version < 90) or (_is_musa and sm_version < 31):
         return False
-    # SM120 uses mma.sync block-scale kernels (no TMEM/tcgen05), added in
-    # DeepGEMM#324; installed builds may predate it, so probe the entry point
-    # (same idiom as the deep_gemm import probe below).
-    if sm_version == 120:
-        try:
-            from deep_gemm import m_grouped_fp8_fp4_gemm_nt_contiguous  # noqa: F401
-        except (ImportError, AttributeError):
-            return False
-    if not (_is_cuda or _is_musa):
+    # SM120/SM121 support (mma.sync block-scale, no TMEM) landed in DeepGEMM#324;
+    # probe every API used by the SM120 DSV4 paths since installed builds may
+    # expose fp8_einsum but still predate the SM120 kernels.
+    if sm_version in (120, 121) and not _sm120_deep_gemm_apis_available():
         return False
 
     try:
         import deep_gemm  # noqa: F401
-    except ImportError:
+    except (ImportError, OSError, RuntimeError):
         return False
 
-    return envs.SGLANG_ENABLE_JIT_DEEPGEMM.get()
+    return True
 
 
 ENABLE_JIT_DEEPGEMM = _compute_enable_deep_gemm()
 
-# DeepGEMM PR #324 supports the Blackwell-family MXFP4 path on both SM100
-# and SM120. The path expects packed UE8M0 scale tensors for FP8/FP4 GEMMs.
-# (The EPv2/DeepEP fp8-dispatch gates read DEEPGEMM_BLACKWELL, so SM120 is
-# included here on this branch; the SGL_USE_DEEPGEMM_BMM weight path is the
-# only consumer that flips with it and stays off by default.)
-DEEPGEMM_BLACKWELL = ENABLE_JIT_DEEPGEMM and (
-    is_sm100_supported() or is_sm120_supported()
+DEEPGEMM_BLACKWELL = ENABLE_JIT_DEEPGEMM and get_platform().is_sm100
+DEEPGEMM_SCALE_UE8M0 = ENABLE_JIT_DEEPGEMM and (
+    get_platform().is_sm100 or get_device_sm() in (120, 121)
 )
-DEEPGEMM_SCALE_UE8M0 = DEEPGEMM_BLACKWELL
 DEEPGEMM_NEED_TMA_ALIGNED_SCALES = not (DEEPGEMM_SCALE_UE8M0 or _is_musa)
+
+
+def _supports_paged_sparse_mqa_logits() -> bool:
+    if not DEEPGEMM_BLACKWELL:
+        return False
+    import deep_gemm
+
+    return all(
+        callable(getattr(deep_gemm, name, None))
+        for name in (
+            "get_paged_sparse_mqa_logits_metadata",
+            "fp8_fp4_paged_sparse_mqa_logits",
+        )
+    )
+
+
+DEEPGEMM_PAGED_SPARSE_MQA_LOGITS = _supports_paged_sparse_mqa_logits()

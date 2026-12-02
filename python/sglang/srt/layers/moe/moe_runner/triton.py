@@ -19,7 +19,6 @@ from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip
 
 if TYPE_CHECKING:
-    from sglang.srt.layers.moe.token_dispatcher.deepep_v2 import DeepEPv2DispatchOutput
     from sglang.srt.layers.moe.token_dispatcher.standard import (
         StandardCombineInput,
         StandardDispatchOutput,
@@ -28,7 +27,6 @@ if TYPE_CHECKING:
 
 @dataclass
 class TritonRunnerInput(RunnerInput):
-
     hidden_states: torch.Tensor
     topk_weights: torch.Tensor
     topk_ids: torch.Tensor
@@ -43,7 +41,6 @@ class TritonRunnerInput(RunnerInput):
 
 @dataclass
 class TritonRunnerOutput(RunnerOutput):
-
     hidden_states: torch.Tensor
 
     @property
@@ -70,13 +67,20 @@ class TritonMoeQuantInfo(MoeQuantInfo):
     a13_scale: Optional[torch.Tensor] = None
     a2_scale: Optional[torch.Tensor] = None
     block_shape: Optional[List[int]] = None
+    # The down projection's scale block when it differs from block_shape: a TP
+    # shard that splits checkpoint blocks refines only the split dimension.
+    w2_block_shape: Optional[List[int]] = None
     # w13 rows were permuted to interleave gate/up at load, so the activation
     # must be applied by the fused up-GEMM epilogue (see fused_moe_kernel).
     fuse_swiglu_interleaved: bool = False
 
 
-class TritonRunnerCore(MoeRunnerCore):
+def _topk_ids_may_be_nonlocal(config: MoeRunnerConfig) -> bool:
+    # only expert parallelism can route a token to an expert this rank does not hold
+    return config.num_experts is None or config.num_experts != config.num_local_experts
 
+
+class TritonRunnerCore(MoeRunnerCore):
     def __init__(self, config: MoeRunnerConfig):
         super().__init__(config)
 
@@ -112,6 +116,7 @@ class TritonRunnerCore(MoeRunnerCore):
                 gemm1_limit=self.config.gemm1_clamp_limit,
                 swiglu_limit=self.config.swiglu_limit,
                 gate_up_interleaved=self.config.gate_up_interleaved,
+                sanitize_topk_ids=_topk_ids_may_be_nonlocal(self.config),
             )
             return TritonRunnerOutput(hidden_states=out)
 
@@ -160,17 +165,17 @@ class TritonRunnerCore(MoeRunnerCore):
             activation=self.config.activation,
             is_gated=self.config.is_gated,
             no_combine=self.config.no_combine,
+            no_combine_keep_router_weight=self.config.no_combine_keep_router_weight,
             inplace=self.config.inplace,
             apply_router_weight_on_input=self.config.apply_router_weight_on_input,
-            routed_scaling_factor=running_state.get(
-                "deepep_v2_routed_scaling_factor", self.config.routed_scaling_factor
-            ),
+            routed_scaling_factor=self.config.routed_scaling_factor,
             gemm1_alpha=self.config.gemm1_alpha,
             gemm1_limit=self.config.gemm1_clamp_limit,
             filter_expert=filter_expert,
             hooks=hooks,
             swiglu_limit=self.config.swiglu_limit,
             fuse_swiglu_interleaved=quant_info.fuse_swiglu_interleaved,
+            w2_block_shape=quant_info.w2_block_shape,
         )
 
         return TritonRunnerOutput(hidden_states=out)
@@ -214,6 +219,7 @@ def fused_experts_none_to_triton(
             gemm1_limit=runner_config.gemm1_clamp_limit,
             swiglu_limit=runner_config.swiglu_limit,
             gate_up_interleaved=runner_config.gate_up_interleaved,
+            sanitize_topk_ids=_topk_ids_may_be_nonlocal(runner_config),
         )
     else:
         if quant_info.use_mxfp8 and is_cuda():
@@ -256,6 +262,7 @@ def fused_experts_none_to_triton(
             block_shape=quant_info.block_shape,
             a1_q=a1_q,
             fuse_swiglu_interleaved=quant_info.fuse_swiglu_interleaved,
+            w2_block_shape=quant_info.w2_block_shape,
         )
 
     return StandardCombineInput(
@@ -304,6 +311,7 @@ def pre_permute_standard_to_triton(
         use_int4_w4a16=quant_info.use_int4_w4a16,
         per_channel_quant=quant_info.per_channel_quant,
         block_shape=quant_info.block_shape,
+        w2_block_shape=quant_info.w2_block_shape,
     )
 
     running_state["config"] = config
@@ -335,102 +343,4 @@ def post_permute_triton_to_standard(
 
     return StandardCombineInput(
         hidden_states=runner_output.hidden_states,
-    )
-
-
-def _prepare_triton_runner_input(
-    hidden_states: torch.Tensor,
-    topk_ids: torch.Tensor,
-    topk_weights: torch.Tensor,
-    quant_info: TritonMoeQuantInfo,
-    running_state: dict,
-) -> TritonRunnerInput:
-    from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import (
-        _prepare_fused_moe_run,
-    )
-
-    (
-        config,
-        down_config,
-        down_moe_use_tma,
-        sorted_token_ids,
-        expert_ids,
-        num_tokens_post_padded,
-    ) = _prepare_fused_moe_run(
-        hidden_states,
-        quant_info.w13_weight,
-        quant_info.w2_weight,
-        topk_ids,
-        use_fp8_w8a8=quant_info.use_fp8_w8a8,
-        use_int8_w8a8=quant_info.use_int8_w8a8,
-        use_int8_w8a16=quant_info.use_int8_w8a16,
-        use_int4_w4a16=quant_info.use_int4_w4a16,
-        per_channel_quant=quant_info.per_channel_quant,
-        block_shape=quant_info.block_shape,
-    )
-    running_state["config"] = config
-    running_state["down_config"] = down_config
-    running_state["down_moe_use_tma"] = down_moe_use_tma
-    return TritonRunnerInput(
-        hidden_states=hidden_states,
-        topk_weights=topk_weights,
-        topk_ids=topk_ids,
-        sorted_token_ids=sorted_token_ids,
-        expert_ids=expert_ids,
-        num_tokens_post_padded=num_tokens_post_padded,
-    )
-
-
-@register_pre_permute("deepep_v2", "triton")
-def pre_permute_deepep_v2_to_triton(
-    dispatch_output: DeepEPv2DispatchOutput,
-    quant_info: TritonMoeQuantInfo,
-    runner_config: MoeRunnerConfig,
-    running_state: dict,
-) -> TritonRunnerInput:
-    hidden_states = dispatch_output.hidden_states
-    hidden_states_scale = dispatch_output.hidden_states_scale
-    topk_ids = dispatch_output.topk_ids
-    topk_weights = dispatch_output.topk_weights
-    if hidden_states_scale is not None or hidden_states.dtype != torch.bfloat16:
-        raise RuntimeError(
-            "DeepEP v2 -> Triton expects BF16 dispatch output without activation scales. "
-            "Use --deepep-v2-dispatcher-output-dtype bf16."
-        )
-    # A2A EP combine inputs are kept unscaled. The model-level MoE forward
-    # applies the routed scaling factor once after combine.
-    running_state["deepep_v2_routed_scaling_factor"] = None
-    valid_rows = (topk_ids >= 0).any(dim=1)
-    running_state["deepep_v2_output_shape"] = hidden_states.shape
-    running_state["deepep_v2_valid_rows"] = valid_rows
-    running_state["deepep_v2_topk_ids"] = topk_ids
-    running_state["deepep_v2_topk_weights"] = topk_weights
-    hidden_states = hidden_states[valid_rows].contiguous()
-    topk_ids = topk_ids[valid_rows].contiguous()
-    topk_weights = topk_weights[valid_rows].contiguous()
-    return _prepare_triton_runner_input(
-        hidden_states, topk_ids, topk_weights, quant_info, running_state
-    )
-
-
-@register_post_permute("triton", "deepep_v2")
-def post_permute_triton_to_deepep_v2(
-    runner_output: TritonRunnerOutput,
-    quant_info: TritonMoeQuantInfo,
-    runner_config: MoeRunnerConfig,
-    running_state: dict,
-):
-    from sglang.srt.layers.moe.token_dispatcher.deepep_v2 import DeepEPv2CombineInput
-
-    valid_rows = running_state["deepep_v2_valid_rows"]
-    output = torch.zeros(
-        running_state["deepep_v2_output_shape"],
-        device=runner_output.hidden_states.device,
-        dtype=runner_output.hidden_states.dtype,
-    )
-    output[valid_rows] = runner_output.hidden_states
-    return DeepEPv2CombineInput(
-        hidden_states=output,
-        topk_ids=running_state["deepep_v2_topk_ids"],
-        topk_weights=running_state["deepep_v2_topk_weights"],
     )

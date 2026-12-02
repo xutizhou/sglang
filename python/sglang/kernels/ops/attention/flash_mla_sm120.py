@@ -1,10 +1,12 @@
 """SM120 FlashMLA sparse decode implementation.
 
 On SM120 (Blackwell Desktop / RTX PRO 6000) the flash_mla CUDA kernel
-is not available, so this module provides alternative implementations:
+is not available, so this module provides alternative implementations,
+selected by ``SGLANG_SM120_FLASHMLA_BACKEND``:
 
-- A fused Triton kernel (default, ``SGLANG_SM120_TRITON_FLASHMLA=1``)
-- A pure-PyTorch fallback (``SGLANG_SM120_TRITON_FLASHMLA=0``)
+- FlashInfer's SM120 sparse MLA decode (``flashinfer``, the default)
+- A fused Triton kernel (``triton``)
+- A pure-PyTorch fallback (``torch``)
 
 The FP8 KV cache uses a page-internal layout where NOPE+ROPE data has
 stride (nope_dim + rope_dim*2) per token, and scales are stored in a
@@ -13,7 +15,8 @@ separate region at the end of each page.
 
 import logging
 import math
-from typing import Optional
+from functools import lru_cache
+from typing import FrozenSet, Optional, Tuple
 
 import torch
 import triton
@@ -77,9 +80,7 @@ def _gather_and_dequant(k_cache, indices, page_size):
     raw_pages = k_cache.as_strided(
         (num_pages, page_bytes),
         (page_bytes, 1),
-    ).view(
-        torch.uint8
-    )  # (num_pages, page_bytes) uint8
+    ).view(torch.uint8)  # (num_pages, page_bytes) uint8
     # Note: float8_e4m3fn and uint8 are both 1 byte, view is safe
 
     # Compute byte offsets within each page
@@ -210,7 +211,7 @@ def _sm120_sparse_decode_fwd(
 _sm120_default_backend = envs.SGLANG_SM120_FLASHMLA_BACKEND.get()
 
 
-_SM120_DECODE_MAX_TOKENS = 64
+SM120_DECODE_MAX_TOKENS = 64
 
 
 def _flash_mla_sm120_prefill(
@@ -268,6 +269,34 @@ def _flash_mla_sm120_prefill(
     return (output.unsqueeze(1), None)
 
 
+@lru_cache(maxsize=1)
+def _flashinfer_dsv4_decode_capabilities() -> Tuple[int, FrozenSet[int]]:
+    """Read the installed FlashInfer DSV4 decode capabilities once."""
+    try:
+        from flashinfer.mla._sparse_mla_sm120 import (
+            _DECODE_DSV4_DISPATCH,
+            _DECODE_MAX_TOKENS,
+        )
+    except (AttributeError, ImportError):
+        return 0, frozenset()
+
+    return int(_DECODE_MAX_TOKENS), frozenset(
+        heads for heads, _ in _DECODE_DSV4_DISPATCH
+    )
+
+
+def flashinfer_dsv4_decode_supports_num_heads(num_heads: int, num_tokens: int) -> bool:
+    """Return whether FlashInfer supports this DSV4 decode head count.
+
+    Keep this capability check fail-closed because SGLang can be used with a
+    locally installed FlashInfer even though the release dependency is pinned.
+    The padded 64-head decode path remains the safe fallback for older builds.
+    Prefill head selection is handled separately by the caller.
+    """
+    decode_max_tokens, supported_heads = _flashinfer_dsv4_decode_capabilities()
+    return num_tokens <= decode_max_tokens and num_heads in supported_heads
+
+
 def flash_mla_with_kvcache_sm120(**kwargs):
     """SM120 FlashMLA sparse decode entry point.
 
@@ -287,7 +316,7 @@ def flash_mla_with_kvcache_sm120(**kwargs):
     extra_topk_length = kwargs.get("extra_topk_length")
 
     if _sm120_default_backend == "flashinfer":
-        if q.shape[0] > _SM120_DECODE_MAX_TOKENS:
+        if q.shape[0] > SM120_DECODE_MAX_TOKENS:
             return _flash_mla_sm120_prefill(
                 q,
                 k_cache,
@@ -392,6 +421,7 @@ def _page_split_kernel(
 
     if page_idx >= N_pages:
         return
+
     if HAS_MASK:
         if tl.load(mask_ptr + page_idx) == 0:
             return
@@ -438,13 +468,12 @@ def _page_mark_kernel(
     the same value 1 are safe (no atomic needed).
     """
     pid = tl.program_id(0)
-    if pid >= N_idx:
-        return
-    idx = tl.load(indices_ptr + pid)
-    if idx < 0:
-        return
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    valid = offs < N_idx
+    idx = tl.load(indices_ptr + offs, mask=valid, other=-1)
+    keep = valid & (idx >= 0)
     page = idx // SRC_PBS
-    tl.store(mask_ptr + page, 1)
+    tl.store(mask_ptr + page, tl.full((BLOCK,), 1, tl.int8), mask=keep)
 
 
 def _split_kv_pages_to_64(
@@ -498,7 +527,6 @@ def _split_kv_pages_to_64(
     else:
         src_stride0 = src_2d.stride(0)
 
-    assert src_stride0 % 8 == 0 and _BYTES_PER_DST_PAGE_PADDED % 8 == 0
     use_mask = touched_indices is not None and touched_indices.numel() > 0
     mask_ptr = src_2d  # dummy, never dereferenced when HAS_MASK is False
     if use_mask:
@@ -519,14 +547,17 @@ def _split_kv_pages_to_64(
         idx_flat = touched_indices.reshape(-1).contiguous()
         if idx_flat.dtype != torch.int32:
             idx_flat = idx_flat.to(torch.int32)
-        _page_mark_kernel[(idx_flat.numel(),)](
+        _MARK_BLOCK = 1024
+        _page_mark_kernel[(triton.cdiv(idx_flat.numel(), _MARK_BLOCK),)](
             idx_flat,
             mask,
             idx_flat.numel(),
             src_pbs,  # SRC_PBS
-            1024,  # BLOCK (unused, kept for JIT signature)
+            _MARK_BLOCK,
         )
         mask_ptr = mask
+
+    assert src_stride0 % 8 == 0 and _BYTES_PER_DST_PAGE_PADDED % 8 == 0
     grid = (N * ratio,)
     _page_split_kernel[grid](
         src_2d,
@@ -671,12 +702,15 @@ def _validate_flashinfer_sparse_mla_backend(
             f"decode_impl={decode_impl!r}."
         )
     if is_glm_sm12_fp8:
-        unsupported = selected - {"flashinfer_sparse_mla"}
+        # flashinfer_sparse_mla stays the auto-selected default on this
+        # platform; triton_sparse_mla is a validated alternative prefill
+        # implementation that the user may select explicitly.
+        unsupported = selected - {"flashinfer_sparse_mla", "triton_sparse_mla"}
         if unsupported:
             raise ValueError(
                 "GLM DSA with FP8 KV cache on NVIDIA SM120/SM121 supports "
-                "only flashinfer_sparse_mla, "
-                f"but got {sorted(unsupported)}."
+                "only flashinfer_sparse_mla (default) or triton_sparse_mla "
+                f"(prefill), but got {sorted(unsupported)}."
             )
     return uses_flashinfer_sparse_mla
 

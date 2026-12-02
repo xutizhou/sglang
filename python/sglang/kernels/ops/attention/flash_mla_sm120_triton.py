@@ -25,7 +25,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.srt.utils.common import is_sm120_supported
+from sglang.srt.utils import is_sm120_supported
 
 logger = logging.getLogger(__name__)
 

@@ -1,25 +1,29 @@
 import subprocess
 import sys
 import unittest
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import torch
 
+from sglang.srt.runtime_context import override_platform
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.mem_cache_utils import routed
 from sglang.test.test_utils import CustomTestCase
 
-with patch.dict(
-    sys.modules,
-    {
-        module: MagicMock()
-        for module in (
-            "sgl_kernel",
-            "sgl_kernel.quantization",
-            "sgl_kernel.scalar_type",
-        )
-    },
-):
+# Stub only these keys: patch.dict would also unload every module first
+# imported under it, and re-importing cutlass's native extension aborts.
+_SGL_KERNEL_STUBS = {
+    module: MagicMock()
+    for module in (
+        "sgl_kernel",
+        "sgl_kernel.quantization",
+        "sgl_kernel.scalar_type",
+    )
+}
+_saved_modules = {name: sys.modules.get(name) for name in _SGL_KERNEL_STUBS}
+sys.modules.update(_SGL_KERNEL_STUBS)
+try:
     from sglang.srt.layers.attention import attention_registry
     from sglang.srt.layers.attention.minicpm import backend as backend_module
     from sglang.srt.layers.attention.minicpm import sparse_utils
@@ -35,8 +39,14 @@ with patch.dict(
         CompressionLevelMetadata,
     )
     from sglang.srt.runtime_context import get_context, get_schedule
+finally:
+    for name, module in _saved_modules.items():
+        if module is None:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = module
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=26, suite="base-a-test-cpu")
 
 
 def _compression_layout():
@@ -65,7 +75,7 @@ def _construct_sparse_backend(
         device="cpu",
         decode_cuda_graph_metadata={},
         req_to_token_pool=req_pool,
-        token_to_kv_pool=SimpleNamespace(),
+        token_to_kv_pool=routed(SimpleNamespace()),
         page_size=1,
     )
     model_runner = SimpleNamespace(
@@ -96,7 +106,7 @@ def _construct_sparse_backend(
     with (
         get_schedule().override(chunked_prefill_size=chunked_prefill_size),
         patch.object(backend_module, "MiniCPMHybridConfig", SimpleNamespace),
-        patch.object(backend_module, "is_blackwell_supported", return_value=blackwell),
+        override_platform(is_blackwell=blackwell),
         patch.object(
             backend_module,
             "FlashAttentionBackend",
@@ -279,9 +289,20 @@ class TestMiniCPMSparseMetadata(CustomTestCase):
 
         model_runner.server_args.attention_backend = "minicpm_flashinfer"
         flashinfer_adapter = object()
+        fake_fuse_kernel = ModuleType("sglang.srt.layers.attention.minicpm.fuse_kernel")
+        fake_fuse_kernel.fused_attn_pooling_online_topk_prefill = Mock(
+            return_value="prefill"
+        )
+        fake_fuse_kernel.fused_attn_pooling_online_topk_decode = Mock(
+            return_value="decode"
+        )
         with (
+            patch.dict(
+                sys.modules,
+                {"sglang.srt.layers.attention.minicpm.fuse_kernel": fake_fuse_kernel},
+            ),
             patch.object(backend_module, "MiniCPMHybridConfig", SimpleNamespace),
-            patch.object(backend_module, "is_blackwell_supported", return_value=True),
+            override_platform(is_blackwell=True),
             patch.object(
                 backend_module,
                 "FlashAttentionBackend",
@@ -297,11 +318,6 @@ class TestMiniCPMSparseMetadata(CustomTestCase):
                 "get_parallel",
                 return_value=SimpleNamespace(attn_tp_size=1),
             ),
-            patch(
-                "sglang.srt.layers.attention.minicpm.fuse_kernel."
-                "fused_attn_pooling_online_topk_prefill",
-                return_value="prefill",
-            ),
             patch.object(backend_module, "attach_compressed_cache"),
         ):
             backend = MiniCPMSparseBackend(model_runner, use_flashinfer=True)
@@ -312,7 +328,7 @@ class TestMiniCPMSparseMetadata(CustomTestCase):
         model_config.num_attention_heads = 8
         with (
             patch.object(backend_module, "MiniCPMHybridConfig", SimpleNamespace),
-            patch.object(backend_module, "is_blackwell_supported", return_value=True),
+            override_platform(is_blackwell=True),
             patch.object(
                 backend_module,
                 "FlashAttentionBackend",
@@ -331,7 +347,7 @@ class TestMiniCPMSparseMetadata(CustomTestCase):
         model_runner.server_args.attention_backend = "minicpm_flashattn"
         with (
             patch.object(backend_module, "MiniCPMHybridConfig", SimpleNamespace),
-            patch.object(backend_module, "is_blackwell_supported", return_value=False),
+            override_platform(is_blackwell=False),
             patch.object(
                 backend_module,
                 "FlashAttentionBackend",
@@ -357,7 +373,7 @@ class TestMiniCPMSparseMetadata(CustomTestCase):
             device="cpu",
             decode_cuda_graph_metadata={},
             req_to_token_pool=req_pool,
-            token_to_kv_pool=SimpleNamespace(),
+            token_to_kv_pool=routed(SimpleNamespace()),
             page_size=1,
         )
         hf_config = SimpleNamespace(
@@ -391,7 +407,7 @@ class TestMiniCPMSparseMetadata(CustomTestCase):
         with (
             backend_module.envs.SGLANG_MINICPM_DENSE_AS_SPARSE.override(True),
             patch.object(backend_module, "MiniCPMHybridConfig", SimpleNamespace),
-            patch.object(backend_module, "is_blackwell_supported", return_value=False),
+            override_platform(is_blackwell=False),
             patch.object(
                 backend_module,
                 "FlashAttentionBackend",
@@ -622,10 +638,11 @@ class TestMiniCPMSparseMetadata(CustomTestCase):
         key_cache = torch.ones(4, 1, 1, 1)
         value_cache = torch.ones(4, 1, 1, 1)
         backend.flash_attn_backend = SimpleNamespace(
+            fa_impl_ver=3,
             prepare_paged_mha_query=Mock(return_value=(q, None, None, None, None)),
             get_paged_mha_kv_cache=Mock(return_value=(key_cache, value_cache)),
         )
-        backend.token_to_kv_pool = SimpleNamespace(set_kv_buffer=Mock())
+        backend.token_to_kv_pool = routed(SimpleNamespace(set_kv_buffer=Mock()))
         backend.attention_adapter = SimpleNamespace(
             forward=Mock(return_value=torch.ones(2, 1, 1))
         )
@@ -649,6 +666,7 @@ class TestMiniCPMSparseMetadata(CustomTestCase):
             return_value=torch.tensor([[[0]]], dtype=torch.int32)
         )
         layer = SimpleNamespace(
+            layer_id=0,
             is_cross_attention=False,
             sliding_window_size=-1,
             tp_q_head_num=1,
@@ -690,11 +708,12 @@ class TestMiniCPMSparseMetadata(CustomTestCase):
         key_cache = torch.ones(4, 1, 1, 1)
         value_cache = torch.ones(4, 1, 1, 1)
         backend.flash_attn_backend = SimpleNamespace(
+            fa_impl_ver=3,
             prepare_paged_mha_query=Mock(return_value=(q, None, None, None, None)),
             get_paged_mha_kv_cache=Mock(return_value=(key_cache, value_cache)),
             forward_decode=Mock(),
         )
-        backend.token_to_kv_pool = SimpleNamespace(set_kv_buffer=Mock())
+        backend.token_to_kv_pool = routed(SimpleNamespace(set_kv_buffer=Mock()))
         backend.attention_adapter = SimpleNamespace(
             forward=Mock(return_value=torch.ones(1, 1, 1))
         )
@@ -722,6 +741,7 @@ class TestMiniCPMSparseMetadata(CustomTestCase):
         backend._compress_decode_keys = Mock()
         backend.get_topk_for_sparse = Mock(return_value=None)
         layer = SimpleNamespace(
+            layer_id=0,
             is_cross_attention=False,
             sliding_window_size=-1,
             tp_q_head_num=1,
@@ -760,10 +780,11 @@ class TestMiniCPMSparseMetadata(CustomTestCase):
         key_cache = torch.ones(8, 1, 1, 1)
         value_cache = torch.ones(8, 1, 1, 1)
         backend.flash_attn_backend = SimpleNamespace(
+            fa_impl_ver=3,
             prepare_paged_mha_query=Mock(return_value=(q, None, None, None, None)),
             get_paged_mha_kv_cache=Mock(return_value=(key_cache, value_cache)),
         )
-        backend.token_to_kv_pool = SimpleNamespace(set_kv_buffer=Mock())
+        backend.token_to_kv_pool = routed(SimpleNamespace(set_kv_buffer=Mock()))
         backend.attention_adapter = SimpleNamespace(
             forward=Mock(return_value=torch.ones(2, 1, 1))
         )
@@ -790,6 +811,7 @@ class TestMiniCPMSparseMetadata(CustomTestCase):
             return_value=torch.tensor([[[0, 1], [0, 1]]], dtype=torch.int32)
         )
         layer = SimpleNamespace(
+            layer_id=0,
             is_cross_attention=False,
             sliding_window_size=-1,
             tp_q_head_num=1,
@@ -950,7 +972,9 @@ class TestMiniCPMSparseMetadata(CustomTestCase):
         pool = SimpleNamespace(get_key_buffer=lambda _layer_id: torch.empty(1, 1, 1))
 
         with (
-            patch.object(sparse_utils, "get_token_to_kv_pool", return_value=pool),
+            patch.object(
+                sparse_utils, "get_kv_layers", return_value=routed(pool).layer_router
+            ),
             patch.object(sparse_utils, "compress_k_core_new") as compress,
         ):
             sparse_utils.get_compress_k_v2(
@@ -1079,10 +1103,16 @@ class TestMiniCPMSparseMetadata(CustomTestCase):
         backend._get_fused_topk_kernel.assert_called_once_with(1, is_prefill=False)
 
     def test_fused_topk_prefill_kernels_compile_for_all_batches_at_startup(self):
-        with patch(
-            "sglang.srt.layers.attention.minicpm.fuse_kernel."
-            "fused_attn_pooling_online_topk_prefill",
-            side_effect=lambda **kwargs: f"prefill-{kwargs['batch_size']}",
+        fake_fuse_kernel = ModuleType("sglang.srt.layers.attention.minicpm.fuse_kernel")
+        fake_fuse_kernel.fused_attn_pooling_online_topk_prefill = Mock(
+            side_effect=lambda **kwargs: f"prefill-{kwargs['batch_size']}"
+        )
+        fake_fuse_kernel.fused_attn_pooling_online_topk_decode = Mock(
+            side_effect=lambda **kwargs: f"decode-{kwargs['batch_size']}"
+        )
+        with patch.dict(
+            sys.modules,
+            {"sglang.srt.layers.attention.minicpm.fuse_kernel": fake_fuse_kernel},
         ):
             backend, *_ = _construct_sparse_backend(
                 max_running_requests=3,
@@ -1104,17 +1134,14 @@ class TestMiniCPMSparseMetadata(CustomTestCase):
         backend.fused_kernel_kwargs = {"topk": 8}
         backend.prefill_kernel_max_seqlen_q_grid = 64
 
-        with (
-            patch(
-                "sglang.srt.layers.attention.minicpm.fuse_kernel."
-                "fused_attn_pooling_online_topk_prefill",
-                return_value="prefill",
-            ) as prefill,
-            patch(
-                "sglang.srt.layers.attention.minicpm.fuse_kernel."
-                "fused_attn_pooling_online_topk_decode",
-                return_value="decode",
-            ) as decode,
+        fake_fuse_kernel = ModuleType("sglang.srt.layers.attention.minicpm.fuse_kernel")
+        prefill = Mock(return_value="prefill")
+        decode = Mock(return_value="decode")
+        fake_fuse_kernel.fused_attn_pooling_online_topk_prefill = prefill
+        fake_fuse_kernel.fused_attn_pooling_online_topk_decode = decode
+        with patch.dict(
+            sys.modules,
+            {"sglang.srt.layers.attention.minicpm.fuse_kernel": fake_fuse_kernel},
         ):
             self.assertEqual(
                 backend._get_fused_topk_kernel(3, is_prefill=True), "prefill"
