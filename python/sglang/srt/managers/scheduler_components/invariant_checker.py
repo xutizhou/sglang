@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from typing import (
@@ -85,6 +86,7 @@ class SchedulerInvariantChecker:
     # Requests that have not both exited and sent their final output; an ended
     # one leaves at the next idle check.
     unended: Set[Req] = field(default_factory=set)
+    last_tree_check: float = float("-inf")
     recent_busy_msgs: Deque[str] = field(
         default_factory=lambda: deque(maxlen=BUSY_MEM_CHECK_LOG_RING_SIZE)
     )
@@ -749,6 +751,11 @@ class SchedulerInvariantChecker:
             )
 
     def _check_tree_cache(self):
+        interval = envs.SGLANG_IDLE_TREE_CHECK_INTERVAL.get()
+        now = time.monotonic()
+        if interval > 0 and now - self.last_tree_check < interval:
+            return
+        self.last_tree_check = now
         ps = self.pool_stats_observer.get_pool_stats()
         if self.tree_cache.supports_prefix_sharing() and (
             (ps.windows and self.tree_cache.supports_swa())
