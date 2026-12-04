@@ -41,6 +41,7 @@ class ListKind(enum.Enum):
     UOCR_PARKED = enum.auto()
     UOCR_RELEASED = enum.auto()
     DEFERRED = enum.auto()
+    MIX_DCP = enum.auto()
 
 
 PD_KINDS = frozenset(

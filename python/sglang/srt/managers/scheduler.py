@@ -796,6 +796,7 @@ class Scheduler(
         self.maybe_init_mm_feature_receive_budget()
 
         self.init_dp_attn_adapter()
+        self.init_mix_dcp()
 
         self.init_pool_stats_observer()
 
@@ -1426,6 +1427,7 @@ class Scheduler(
         # Set by the ShutdownReq handler to break the event loop for graceful shutdown.
         self.gracefully_exit = False
         self.waiting_queue = IndexedReqList(ListKind.WAITING, abort=self._abort_waiting)
+        self.mix_dcp = None
         # Read on every prefill pass, so cache it.
         self.log_schedule_decisions = get_observability().log_schedule_decisions
         # The running decoding batch for continuous batching
@@ -2788,6 +2790,17 @@ class Scheduler(
             scripted_scheduler_hook=self.scripted_scheduler_hook,
             scheduler_stage_metrics=self.scheduler_stage_metrics,
         )
+
+    def init_mix_dcp(self) -> None:
+        from sglang.srt.managers import mix_dcp_scheduler
+
+        if mix_dcp_scheduler.enabled(self):
+            self.mix_dcp = mix_dcp_scheduler.MixDcpScheduler(self)
+
+    def _mix_dcp_share(self, adder: PrefillAdder, req: Req):
+        if self.mix_dcp is None:
+            return nullcontext()
+        return self.mix_dcp.share(adder, req)
 
     def init_dp_attn_adapter(self) -> None:
         # Spec workers have no .model_runner of their own; the prefill graph
@@ -4501,6 +4514,9 @@ class Scheduler(
         if running_batch.batch_size() < running_bs:
             running_batch.batch_is_full = False
 
+        if self.mix_dcp is not None:
+            self.mix_dcp.begin_step()
+
         if self.dllm_config is not None:
             new_batch = self.get_new_batch_dllm(running_batch, staged)
         elif self._should_defer_prefill(running_batch):
@@ -4510,6 +4526,8 @@ class Scheduler(
             prefill_plan = self.get_new_batch_prefill(running_batch)
             new_batch = prefill_plan.batch_to_run
             running_batch = prefill_plan.running_batch
+        if self.mix_dcp is not None and not self.mix_dcp.synced:
+            new_batch = self.mix_dcp.complete(new_batch, can_help=False)
 
         need_mlp_sync = self.require_mlp_sync
         if (
@@ -4602,6 +4620,8 @@ class Scheduler(
             prefill_delayer_single_pass=prefill_delayer_single_pass,
             running_batch=running_batch,
         )
+        if self.mix_dcp is not None:
+            ret = self.mix_dcp.complete(ret)
 
         if self.prefill_delayer:
             observed_prefill_bs = prefill_delayer_single_pass.finalize(
@@ -4769,6 +4789,8 @@ class Scheduler(
             token_budget += num_mixed_decode_tokens
             chunked_prefill_size = min(chunked_prefill_size, token_budget)
             max_prefill_tokens = min(max_prefill_tokens, token_budget)
+        if self.mix_dcp is not None:
+            chunked_prefill_size = self.mix_dcp.admit_budget(chunked_prefill_size)
 
         # Prefill policy
         # Get BLOCK_M from the backend for tile-budget admission logic
@@ -4812,7 +4834,9 @@ class Scheduler(
                 self.page_size,
                 processed_tokens=self.processed_tokens_counter,
             )
-            if adder.add_chunked_req(resumed_req) is None:
+            with self._mix_dcp_share(adder, resumed_req):
+                still_chunked = adder.add_chunked_req(resumed_req)
+            if still_chunked is None:
                 # Its last chunk is in this batch.
                 move([resumed_req], self.prefill_launched_reqs)
 
@@ -4989,11 +5013,16 @@ class Scheduler(
                     if bounded_active:
                         self.policy.mark_admission_skipped(req)
                     continue
-            res = adder.add_one_req(
-                req,
-                has_chunked_req=(self.chunked_req is not None),
-                truncation_align_size=self.truncation_align_size,
-            )
+            if self.mix_dcp is not None and self.mix_dcp.defer(adder, req):
+                if defer_cow_slot:
+                    self._drop_unadmitted_match(req)
+                continue
+            with self._mix_dcp_share(adder, req):
+                res = adder.add_one_req(
+                    req,
+                    has_chunked_req=(self.chunked_req is not None),
+                    truncation_align_size=self.truncation_align_size,
+                )
 
             if self.enable_lora:
                 running_loras.add(req.lora_id)
@@ -5046,6 +5075,17 @@ class Scheduler(
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_end()
 
+        if self.mix_dcp is not None:
+            self.mix_dcp.apply(
+                adder,
+                adder.can_run_list,
+                [
+                    r
+                    for r in (self.chunked_req, adder.new_chunked_req)
+                    if r is not None and any(r is x for x in adder.can_run_list)
+                ],
+            )
+
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list
         if len(can_run_list) == 0:
@@ -5089,7 +5129,11 @@ class Scheduler(
 
         # Create a new batch
         new_batch = ScheduleBatch.init_new(
-            can_run_list,
+            (
+                can_run_list + self.mix_dcp.helpers
+                if self.mix_dcp is not None
+                else can_run_list
+            ),
             self.req_to_token_pool,
             self.token_to_kv_pool_allocator,
             self.tree_cache,
@@ -5112,6 +5156,8 @@ class Scheduler(
             )
 
         new_batch.prepare_for_extend()
+        if self.mix_dcp is not None:
+            self.mix_dcp.attach(new_batch)
         self.penalty_status_pool.alloc(new_batch.reqs)
         self.penalty_status_pool.reset_history(new_batch.reqs)
 
@@ -5233,6 +5279,7 @@ class Scheduler(
             self.uocr_runtime,
             self.deferred_responses,
             self.decode_offload_manager,
+            self.mix_dcp,
         )
         for component in components:
             if component is None:
@@ -5549,6 +5596,8 @@ class Scheduler(
             # later request matched as device prefix; don't early-send them (#44070).
             load_pending = batch.hicache_consumer_index >= 0
             for req in batch.reqs:
+                if self.mix_dcp is not None and self.mix_dcp.skip_early_send(req):
+                    continue
                 self.maybe_send_cached_prefix_chunk(req, allow_send=not load_pending)
 
         # Run forward
@@ -6039,12 +6088,16 @@ class Scheduler(
         if batch.forward_mode.is_decode():
             self.batch_result_processor.process_batch_result_decode(batch, result)
         elif batch.forward_mode.is_extend():
+            if self.mix_dcp is not None:
+                self.mix_dcp.before_result(batch, result)
             if batch.is_dllm():
                 self.process_batch_result_dllm(batch, result)
             elif self.disaggregation_mode == DisaggregationMode.PREFILL:
                 self.process_batch_result_disagg_prefill(batch, result)
             else:
                 self.batch_result_processor.process_batch_result_prefill(batch, result)
+            if self.mix_dcp is not None:
+                self.mix_dcp.after_result(batch)
         elif batch.forward_mode.is_prebuilt():
             # An inner idle batch ran a forward (`_run_batch_prebuilt`), and
             # its launch is this result's: the host sees that forward end

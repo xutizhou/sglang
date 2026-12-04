@@ -892,6 +892,8 @@ class SchedulerDisaggregationPrefillMixin:
         running_batch.batch_is_full = False
 
         self.resolve_waiting_queue_bootstrap()
+        if self.mix_dcp is not None:
+            self.mix_dcp.begin_step()
 
         # Skip repeated chunk processing while polling a pending batch.
         if last_batch is None or not last_batch.prefill_chunk_processed:
@@ -902,6 +904,8 @@ class SchedulerDisaggregationPrefillMixin:
                 last_batch.prefill_chunk_processed = True
 
         if self.maybe_delay_freetoken_prefill():
+            if self.mix_dcp is not None:
+                self.mix_dcp.complete(None, can_help=False)
             return NextBatchPlan(batch_to_run=None, running_batch=running_batch)
 
         prefill_plan = self.get_new_batch_prefill(running_batch)
