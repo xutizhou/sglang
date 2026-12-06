@@ -69,6 +69,11 @@ from sglang.srt.layers.attention.deepseek_v4_backend import DSV4Metadata
 from sglang.srt.layers.attention.dsa.utils import (
     is_dsa_enable_prefill_cp,
 )
+from sglang.srt.layers.attention.dsv4.b12x_wo_proj import (
+    b12x_wo_proj_enabled,
+    forward_b12x_wo_projection,
+    setup_b12x_wo_projection,
+)
 from sglang.srt.layers.attention.dsv4.compressor import Compressor
 from sglang.srt.layers.attention.dsv4.dsv41_sparse import (
     DeepseekV41Compressor,
@@ -1089,7 +1094,13 @@ class MqaAttentionBase(nn.Module):
         self.use_npu_arch35_mxfp8_wo_a = use_npu_arch35_mxfp8_wo_a(
             quant_config, wo_a_keeps_quant_config
         )
-        quantize_wo_a = fp8 or self.use_npu_arch35_mxfp8_wo_a
+        self.use_b12x_wo_proj = (
+            b12x_wo_proj_enabled(quant_config, config)
+            and wo_a_keeps_quant_config is not False
+            and wo_a_fp8 is not False
+        )
+        self._b12x_wo_weights = None
+        quantize_wo_a = fp8 or self.use_npu_arch35_mxfp8_wo_a or self.use_b12x_wo_proj
         if wo_a_keeps_quant_config is None:
             keep_source_quant = (
                 quant_config is not None and quant_config.get_name() == "expert_pack"
@@ -1159,6 +1170,8 @@ class MqaAttentionBase(nn.Module):
             self.wo_a._dsv4_npu_arch35_mxfp8_wo_a = True
             self.wo_a._dsv4_num_groups = self.n_local_groups
             self.wo_a._dsv4_o_lora_rank = self.o_lora_rank
+        elif self.use_b12x_wo_proj:
+            self.wo_a.keep_plain_weight_layout = True
         elif fp8:
             self.wo_a.weight_scale_inv.format_ue8m0 = _FP8_WO_A_UE8M0
             # wo_a is quantized but never *applied* through its quant method:
@@ -1553,6 +1566,7 @@ class MQALayer(MqaAttentionBase):
             and _fused_wo_a_arch_supported()
             and not self.wo_a_fp8
             and not self.use_npu_arch35_mxfp8_wo_a
+            and not self.use_b12x_wo_proj
             and self.wo_a.weight.dtype == torch.bfloat16
             and self.wo_a.weight.shape == (self.n_local_groups * self.o_lora_rank, 4096)
             and can_use_fused_wo_a(self.n_local_groups, self.o_lora_rank)
@@ -3002,6 +3016,13 @@ class MQALayer(MqaAttentionBase):
                     **({} if inv_rope is None else {"inv_rope": inv_rope}),
                 )
             o = o[:, tp_slice, :]
+        if (
+            self._b12x_wo_weights is not None
+            and inv_rope is None
+            and wo_a_quant_freqs is None
+            and self.attn_tp_size == 1
+        ):
+            return forward_b12x_wo_projection(self, o, positions)
         o = self._project_wo_a(
             o,
             positions=positions,
@@ -4873,6 +4894,7 @@ class DeepseekV4ForCausalLM(
         self.quant_config = quant_config
         self.wo_a_fp8 = wo_a_fp8_gemm_enabled(quant_config)
         self.use_npu_arch35_mxfp8_wo_a = use_npu_arch35_mxfp8_wo_a(quant_config)
+        self.use_b12x_wo_proj = b12x_wo_proj_enabled(quant_config, config)
         # The weight loader reads this after the build.
         self.num_fused_shared_experts = get_num_fused_shared_experts()
         self.vision = None
@@ -5325,7 +5347,27 @@ class DeepseekV4ForCausalLM(
 
         for module in self.modules():
             if isinstance(module, MQALayer):
+                setup_b12x_wo_projection(module)
                 module.setup_mega_attention()
+
+        if hasattr(self, "lm_head"):
+            from sglang.srt.layers.logits_processor import (
+                can_use_sm120_target_fp8_lm_head,
+                prequantize_fp8_lm_head,
+            )
+
+            if can_use_sm120_target_fp8_lm_head(self.lm_head):
+                prequantize_fp8_lm_head(self.lm_head)
+
+        if (
+            envs.SGLANG_OPT_SM120_SHARED_EXPERT_OVERLAP.get()
+            and torch.cuda.is_available()
+        ):
+            from sglang.srt.models.deepseek_common.moe_transport import (
+                get_shared_expert_stream,
+            )
+
+            get_shared_expert_stream(torch.device("cuda", torch.cuda.current_device()))
 
         if is_nextn:
             return
@@ -5530,7 +5572,9 @@ class DeepseekV4ForCausalLM(
         # Must mirror MQALayer.__init__'s `quantize_wo_a`: dequantizing wo_a here
         # while the layer allocated an FP8 parameter (or vice versa) fails the
         # weight loader's dtype check.
-        if not (self.wo_a_fp8 or self.use_npu_arch35_mxfp8_wo_a):
+        if not (
+            self.wo_a_fp8 or self.use_npu_arch35_mxfp8_wo_a or self.use_b12x_wo_proj
+        ):
             weights = _prepare_deepseek_v4_weights(weights, self.quant_config)
 
         stacked_params_mapping = DEEPSEEK_V4_STACKED_PARAMS_MAPPING
@@ -5583,7 +5627,11 @@ class DeepseekV4ForCausalLM(
             weight_names = []
             for name, loaded_weight in weights:
                 if (
-                    (self.wo_a_fp8 or self.use_npu_arch35_mxfp8_wo_a)
+                    (
+                        self.wo_a_fp8
+                        or self.use_npu_arch35_mxfp8_wo_a
+                        or self.use_b12x_wo_proj
+                    )
                     and name.endswith(".wo_a.weight")
                     and loaded_weight.dtype != torch.float8_e4m3fn
                 ):

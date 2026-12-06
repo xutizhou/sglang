@@ -1,6 +1,7 @@
 """MoE operand transport and completion, preserving source residual rows."""
 
 from contextlib import contextmanager, nullcontext
+from typing import Optional
 
 import torch
 
@@ -38,6 +39,21 @@ from sglang.srt.utils import get_bool_env_var, is_hip
 
 _is_hip = is_hip()
 SHARED_EXPERT_LOCAL = get_bool_env_var("SGLANG_DP_SHARED_EXPERT_LOCAL")
+_SHARED_EXPERT_STREAMS: dict[int, torch.cuda.Stream] = {}
+
+
+def get_shared_expert_stream(device: torch.device) -> Optional[torch.cuda.Stream]:
+    if (
+        not envs.SGLANG_OPT_SM120_SHARED_EXPERT_OVERLAP.get()
+        or device.type != "cuda"
+    ):
+        return None
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    stream = _SHARED_EXPERT_STREAMS.get(idx)
+    if stream is None and not torch.cuda.is_current_stream_capturing():
+        stream = torch.cuda.Stream(device=device)
+        _SHARED_EXPERT_STREAMS[idx] = stream
+    return stream
 
 
 def shared_expert_runs_locally(moe):
@@ -162,6 +178,8 @@ class MoeRowTransport(ComputeTransport):
         # A replicated shared expert can run on local rows before the gather;
         # its output is added after returning the routed experts' local slice.
         _shared_local = None
+        _se_stream = None
+        _use_paired_2isl = False
         do_shared_local = _use_tp_moe_gather and shared_expert_runs_locally(moe)
         if _use_cp:
             moe_a2a_backend = get_moe_a2a_backend()
@@ -183,15 +201,57 @@ class MoeRowTransport(ComputeTransport):
                 get_global_dp_buffer(get_parallel().tp_group),
                 hidden_states,
             )
+            _se_stream = None
             if do_shared_local and local_hidden_states.shape[0] > 0:
-                _shared_local = moe._forward_shared_experts(local_hidden_states)
+                # Restrict side-stream overlap to attn_tp_size == 1 equal-chunk
+                # gather where dp_gather_replicate never mutates local_hidden_states
+                # in place (attn_tp > 1 zeros/reduce-scatters local inputs).
+                if get_parallel().attn_tp_size == 1 and _use_reduce_scatter:
+                    _se_stream = get_shared_expert_stream(local_hidden_states.device)
+                if _se_stream is not None:
+                    cur_stream = torch.cuda.current_stream(local_hidden_states.device)
+                    local_hidden_states.record_stream(_se_stream)
+                    _se_stream.wait_stream(cur_stream)
+                    with torch.cuda.stream(_se_stream):
+                        _shared_local = moe._forward_shared_experts(local_hidden_states)
+                    _shared_local.record_stream(cur_stream)
+                else:
+                    _shared_local = moe._forward_shared_experts(local_hidden_states)
             # Pad rows are not refreshed during graph replay. Stale bf16-max
             # values can overflow the MoE and contaminate the combine output.
             if _is_hip:
                 _mask_dp_pad_rows(local_hidden_states, forward_batch)
-            # self_attn has already reduced across attention TP, so these hidden
-            # states are replicated and must not be summed by a partial gather.
-            dp_gather_replicate(hidden_states, local_hidden_states, forward_batch)
+            # Row-independent MoE layers can keep b12x 2-island paired row order
+            # across AG -> MoE -> RS and skip both intermediate transposes, but
+            # only when both gather and reduce-scatter are guaranteed to run on
+            # the same b12x paired handle.
+            b12x_ts = getattr(get_parallel().tp_group, "_b12x_twoshot_handle", None)
+            _use_paired_2isl = (
+                b12x_ts is not None
+                and envs.SGLANG_OPT_SM120_B12X_TWOSHOT_PAIRED.get()
+                and not envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
+                # mask_dp_pad_moe_topk_ids indexes counts in rank order [0..7],
+                # which does not match paired 2-island row order [0,4,1,5,2,6,3,7].
+                and not envs.SGLANG_OPT_MASK_DP_PAD_MOE.get()
+                and _use_reduce_scatter
+                and not should_use_dp_reduce_scatterv()
+                and not _use_reduce_scatterv
+                and not getattr(moe, "is_hash", False)
+                and getattr(
+                    getattr(moe, "gate", None), "e_score_correction_bias_vl", None
+                )
+                is None
+                and b12x_ts.supports_paired_for_local_rows(local_hidden_states)
+            )
+            paired_ctx = (
+                b12x_ts.paired_layout(True)
+                if _use_paired_2isl
+                else nullcontext()
+            )
+            with paired_ctx:
+                # self_attn has already reduced across attention TP, so these hidden
+                # states are replicated and must not be summed by a partial gather.
+                dp_gather_replicate(hidden_states, local_hidden_states, forward_batch)
         _a2a_scatter_chunks = None
         if _use_tp_attn_a2a_scatter:
             s, r = get_parallel().attn_tp_size, get_parallel().attn_tp_rank
@@ -219,6 +279,8 @@ class MoeRowTransport(ComputeTransport):
         self._use_reduce_scatter = _use_reduce_scatter
         self.mlp_reduce_scatter = mlp_reduce_scatter
         self._shared_local = _shared_local
+        self._se_stream = _se_stream if _use_tp_moe_gather else None
+        self._use_paired_2isl = _use_paired_2isl if _use_tp_moe_gather else False
         self.do_shared_local = do_shared_local
         self._a2a_scatter_chunks = _a2a_scatter_chunks
         self.gathered_rows = gathered_rows
@@ -262,6 +324,11 @@ class MoeRowTransport(ComputeTransport):
             else:
                 hidden_states = attn_cp_interleave_reduce_scatter(hidden_states)
         elif _use_tp_moe_gather:
+            if self._se_stream is not None:
+                torch.cuda.current_stream(hidden_states.device).wait_stream(
+                    self._se_stream
+                )
+                self._se_stream = None
             hidden_states, global_hidden_states = (
                 get_local_dp_buffer(get_parallel().tp_group),
                 hidden_states,
@@ -273,7 +340,18 @@ class MoeRowTransport(ComputeTransport):
                     sizes=get_dp_global_num_tokens(),
                 )
             elif _use_reduce_scatter:
-                dp_reduce_scatter_tensor(hidden_states, global_hidden_states)
+                b12x_ts = (
+                    getattr(get_parallel().tp_group, "_b12x_twoshot_handle", None)
+                    if self._use_paired_2isl
+                    else None
+                )
+                paired_ctx = (
+                    b12x_ts.paired_layout(True)
+                    if b12x_ts is not None
+                    else nullcontext()
+                )
+                with paired_ctx:
+                    dp_reduce_scatter_tensor(hidden_states, global_hidden_states)
             else:
                 dp_scatter(hidden_states, global_hidden_states, forward_batch)
             if _shared_local is not None:

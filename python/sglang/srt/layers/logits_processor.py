@@ -97,6 +97,93 @@ if _use_aiter_lm_head:
     from aiter.tuned_gemm import tgemm
 
 
+_FP8_LM_HEAD_DTYPE = torch.float8_e4m3fn
+_FP8_LM_HEAD_MAX = 448.0
+_FP8_LM_HEAD_WEIGHT_UPDATE_ERROR = (
+    "Online weight updates are not supported when lm_head caches FP8 weights."
+)
+
+
+def can_use_sm120_target_fp8_lm_head(
+    lm_head: nn.Module,
+    hidden_states: Optional[torch.Tensor] = None,
+) -> bool:
+    """Return True iff the opt-in SM120 FP8 target lm_head path is safe to run."""
+    if not envs.SGLANG_OPT_SM120_TARGET_FP8_LM_HEAD.get():
+        return False
+    if envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get():
+        return False
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+    from sglang.srt.runtime_context import get_platform
+
+    if not get_platform().is_sm120 or is_batch_invariant_mode_enabled():
+        return False
+    weight = getattr(lm_head, "weight", None)
+    if (
+        weight is None
+        or not weight.is_cuda
+        or not weight.is_floating_point()
+        or weight.ndim != 2
+        or weight.shape[-1] % 16 != 0
+        or weight.shape[0] % 16 != 0
+    ):
+        return False
+    if hidden_states is not None and (
+        not hidden_states.is_cuda or hidden_states.shape[0] <= 0
+    ):
+        return False
+    return True
+
+
+def fp8_quant_per_row(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Per-row (dim=-1) symmetric fp8 quant. Returns (fp8 tensor, float32 scale [rows, 1])."""
+    amax = x.abs().amax(dim=-1, keepdim=True).to(torch.float32).clamp_(min=1e-6)
+    scale = amax / _FP8_LM_HEAD_MAX
+    x_fp8 = (
+        (x.to(torch.float32) / scale)
+        .clamp_(-_FP8_LM_HEAD_MAX, _FP8_LM_HEAD_MAX)
+        .to(_FP8_LM_HEAD_DTYPE)
+    )
+    return x_fp8, scale
+
+
+def prequantize_fp8_lm_head(lm_head: nn.Module) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Quantize and cache lm_head weight and transposed scale for torch._scaled_mm."""
+    w_fp8, w_scale = fp8_quant_per_row(lm_head.weight)
+    w_scale_t = w_scale.t().contiguous()
+    lm_head._fp8_weight_cache = w_fp8
+    lm_head._fp8_wscale_t_cache = w_scale_t
+    lm_head._direct_weight_update_error = _FP8_LM_HEAD_WEIGHT_UPDATE_ERROR
+    return w_fp8, w_scale_t
+
+
+def fp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
+    """logits = hidden @ weight.T computed in fp8 via fused quant + torch._scaled_mm."""
+    weight = lm_head.weight  # [N(vocab_slice), K(hidden)]
+    w_fp8 = getattr(lm_head, "_fp8_weight_cache", None)
+    w_scale_t = getattr(lm_head, "_fp8_wscale_t_cache", None)
+    if w_fp8 is None or w_scale_t is None or w_fp8.shape != weight.shape:
+        w_fp8, w_scale_t = prequantize_fp8_lm_head(lm_head)
+    h_in = hidden if hidden.is_contiguous() else hidden.contiguous()
+    if h_in.dtype == torch.bfloat16 and h_in.is_cuda and torch.version.hip is None:
+        from sgl_kernel import sgl_per_token_quant_fp8
+
+        h_fp8 = torch.empty(h_in.shape, dtype=_FP8_LM_HEAD_DTYPE, device=h_in.device)
+        h_scale = torch.empty(
+            (h_in.shape[0], 1), dtype=torch.float32, device=h_in.device
+        )
+        sgl_per_token_quant_fp8(h_in, h_fp8, h_scale)
+    else:
+        h_fp8, h_scale = fp8_quant_per_row(h_in)
+    return torch._scaled_mm(
+        h_fp8,
+        w_fp8.t(),
+        scale_a=h_scale,
+        scale_b=w_scale_t,
+        out_dtype=hidden.dtype,
+    )
+
+
 def _aiter_lm_head_ok(hidden_states: torch.Tensor, weight: torch.Tensor) -> bool:
     return (
         _use_aiter_lm_head
@@ -1493,6 +1580,16 @@ class LogitsProcessor(nn.Module):
                 )
             elif _aiter_lm_head_ok(hidden_states, lm_head.weight):
                 logits = tgemm.mm(hidden_states, lm_head.weight)
+            elif can_use_sm120_target_fp8_lm_head(lm_head, hidden_states):
+                lhs = hidden_states.to(lm_head.weight.dtype)
+                logits = fp8_lm_head_matmul(lhs, lm_head)
+                if (
+                    out is not None
+                    and out.dtype == logits.dtype
+                    and out.shape == logits.shape
+                ):
+                    out.copy_(logits)
+                    logits = out
             else:
                 lhs = hidden_states.to(lm_head.weight.dtype)
                 if out is not None and out.dtype == lm_head.weight.dtype:
