@@ -280,13 +280,6 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
     if not is_mega_moe_experts_ready(moe.experts):
         return False
     if _device_sm == 120:
-        # The SM120 routed path has no non-mega fallback for its weight layout.
-        if hidden_states.shape[0] > _SM120_MAX_TOKENS_PER_RANK:
-            raise ValueError(
-                "SM120 MegaMoE supports at most "
-                f"{_SM120_MAX_TOKENS_PER_RANK} tokens per rank, got "
-                f"{hidden_states.shape[0]}"
-            )
         return True
     if get_is_capture_mode():
         return True
@@ -560,14 +553,32 @@ def _run_mega_routed(
         )
 
     if sm120_num_tokens is not None:
-        return _run_sm120_routed(
-            moe,
-            hidden_states,
-            topk_ids,
-            topk_weights,
-            sm120_num_tokens,
-            routed_scaling_factor=routed_scaling_factor,
-        )
+        chunks = -(-sm120_num_tokens // _SM120_MAX_TOKENS_PER_RANK)
+        if chunks <= 1:
+            return _run_sm120_routed(
+                moe,
+                hidden_states,
+                topk_ids,
+                topk_weights,
+                sm120_num_tokens,
+                routed_scaling_factor=routed_scaling_factor,
+            )
+        size = -(-sm120_num_tokens // chunks)
+        outputs = []
+        for c in range(chunks):
+            start = min(c * size, num_tokens)
+            end = min((c + 1) * size, num_tokens)
+            outputs.append(
+                _run_sm120_routed(
+                    moe,
+                    hidden_states[start:end],
+                    None if topk_ids is None else topk_ids[start:end],
+                    None if topk_weights is None else topk_weights[start:end],
+                    min(size, sm120_num_tokens - c * size),
+                    routed_scaling_factor=routed_scaling_factor,
+                )
+            )
+        return torch.cat(outputs)
 
     return run_mega_routed_experts(
         moe.experts,

@@ -13,6 +13,7 @@ from sglang.kernels.ops.attention.dsv4 import (
 )
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsv4 import mix_dcp_exchange
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.deepseek_v4_backend import DSV4Metadata
@@ -167,6 +168,11 @@ class CompressorBackendMixin:
         kv_score_input = compressor.compute_kv_score(x, forward_batch)
 
         state_pool = compressor.get_state_pool(self)
+        mix_dcp = mix_dcp_exchange.get_plan(forward_batch)
+        if mix_dcp is not None:
+            mix_dcp_exchange.ring_exchange(
+                self, forward_batch, kv_score_input, state_pool, compressor.ratio
+            )
         from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
             is_unified_kv_fp8,
             is_unified_kv_triton,
@@ -251,6 +257,21 @@ class CompressorBackendMixin:
                 None if kv_cache_rope is None else kv_cache_rope.view(dtype=torch.uint8)
             ),
         )
+        if mix_dcp is not None:
+            _, compress_layer_id, compress_kv_pool = token_to_kv_pool.layer_mapping[
+                layer_id
+            ]
+            if compressor.is_in_indexer:
+                pages = token_to_kv_pool.c4_indexer_kv_pool.index_k_with_scale_buffer[
+                    compress_layer_id
+                ]
+                swa = None
+            else:
+                pages = compress_kv_pool.kv_buffer[compress_layer_id]
+                swa = token_to_kv_pool.get_swa_raw_buffer(layer_id)
+            mix_dcp_exchange.page_exchange(
+                self, forward_batch, pages, token_to_kv_pool.page_size, swa
+            )
         online_c128_mtp = getattr(self, "online_c128_mtp", None)
         if online_c128_mtp is not None:
             online_c128_mtp.write_prefix_states(

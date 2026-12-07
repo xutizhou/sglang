@@ -66,6 +66,7 @@ from sglang.srt.hardware_backend.npu.utils import (
 )
 from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.attention.deepseek_v4_backend import DSV4Metadata
+from sglang.srt.layers.attention.dsv4 import mix_dcp_exchange
 from sglang.srt.layers.attention.dsa.utils import (
     is_dsa_enable_prefill_cp,
 )
@@ -2655,6 +2656,13 @@ class MQALayer(MqaAttentionBase):
                         self.compressor,
                     )
 
+        if self.compressor is None and mix_dcp_exchange.get_plan(forward_batch) is not None:
+            mix_dcp_exchange.swa_exchange(
+                attn_backend,
+                forward_batch,
+                attn_backend.token_to_kv_pool.get_swa_raw_buffer(self.layer_id),
+            )
+
         return q, kv
 
     def _forward_real_rows(
@@ -2669,7 +2677,7 @@ class MQALayer(MqaAttentionBase):
         # x_quant is laid out for every row (MXFP8 scales are swizzled), so the
         # real rows are quantized again inside attention.
         with real_rows_scope(forward_batch, real_num_tokens):
-            out = self.forward(
+            out = self._forward(
                 x[:real_num_tokens],
                 positions[:real_num_tokens],
                 forward_batch,
@@ -2680,6 +2688,25 @@ class MQALayer(MqaAttentionBase):
         return pad_with_zero_rows(out, x.shape[0])
 
     def forward(
+        self,
+        x: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        x_quant: Optional[torch.Tensor] = None,
+        defer_all_reduce: bool = False,
+    ) -> Union[torch.Tensor, mhc.AttnOutput]:
+        mix_dcp_exchange.begin_layer(forward_batch, self.layer_id)
+        out = self._forward(
+            x,
+            positions,
+            forward_batch,
+            x_quant=x_quant,
+            defer_all_reduce=defer_all_reduce,
+        )
+        mix_dcp_exchange.end_layer(forward_batch, self.compress_ratio, x.device)
+        return out
+
+    def _forward(
         self,
         x: torch.Tensor,
         positions: torch.Tensor,
@@ -4658,6 +4685,7 @@ class DeepseekV4Model(nn.Module):
             ):
                 forward_batch.positions = positions
 
+        mix_dcp_exchange.start_prefix(forward_batch, get_attn_backend())
         # Reset Compressor's per-step freqs_cis cache from any previous step.
         for _attr in ("freqs_cis_c4", "freqs_cis_c128"):
             if hasattr(forward_batch, _attr):
