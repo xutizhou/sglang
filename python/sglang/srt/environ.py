@@ -1502,6 +1502,22 @@ class Envs:
     # Store DeepSeek-V4 SWA KV directly in FlashInfer's 64-token SM120 page
     # layout. The scheduler continues to allocate 256-token logical pages.
     SGLANG_OPT_SM120_DIRECT_SWA_KV = EnvBool(False)
+    # SM120 (RTX 6000D) DeepSeek-V4.1 decode optimizations (all opt-in).
+    # Persistent PCIe FP8 two-shot all_gather / reduce_scatter via b12x.
+    SGLANG_OPT_SM120_B12X_TWOSHOT = EnvBool(False)
+    SGLANG_OPT_SM120_B12X_TWOSHOT_MAX_ROWS = EnvInt(128)
+    # Min per-rank rows to switch 8-GPU PCIe TwoShot to 2-island (4x2) hierarchy; 0 disables.
+    SGLANG_OPT_SM120_B12X_TWOSHOT_2ISLAND_MIN_ROWS = EnvInt(0)
+    # Fuse clamped-SiLU activation + MXFP8 quantization + EP scatter in Humming INDEXED MoE.
+    SGLANG_OPT_SM120_HUMMING_FUSED_ACT_QUANT = EnvBool(False)
+    # Overlap local DP shared experts on a dedicated CUDA stream across DP gather + routed MoE.
+    SGLANG_OPT_SM120_SHARED_EXPERT_OVERLAP = EnvBool(False)
+    # Use SM120 DeepGEMM FP4 paged MQA logits + direct topk_among_blocks in DenseBlocksBackend decode.
+    SGLANG_OPT_SM120_DEEPGEMM_CANDIDATE_DECODE = EnvBool(False)
+    # Use b12x.gemm.wo_projection (fused inv_rope + MXFP8 wo_a + wo_b) on SM120 MQALayer.
+    SGLANG_OPT_SM120_B12X_WO_PROJ = EnvBool(False)
+    # Compute target lm_head projection in per-row FP8 via torch._scaled_mm.
+    SGLANG_OPT_SM120_TARGET_FP8_LM_HEAD = EnvBool(False)
     SGLANG_FLASHINFER_PREFILL_SPLIT_TILE_SIZE = EnvInt(4096)
     SGLANG_FLASHINFER_DECODE_SPLIT_TILE_SIZE = EnvInt(2048)
     SGLANG_FLASHINFER_AUTOTUNE_CACHE = EnvBool(True)

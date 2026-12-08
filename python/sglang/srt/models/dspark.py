@@ -18,7 +18,10 @@ from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
 from sglang.srt.distributed.device_communicators.vocab_gather import make_vocab_gather
 from sglang.srt.environ import envs
 from sglang.srt.layers.linear import ReplicatedLinear
-from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
+from sglang.srt.layers.logits_processor import (
+    fp8_lm_head_matmul as _fp8_lm_head_matmul,
+    should_apply_lm_head_quant_method,
+)
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, layer_window_locs
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.dflash import DFlashDraftModel, DFlashMLAAttention
@@ -35,38 +38,6 @@ if TYPE_CHECKING:
     from sglang.srt.distributed.device_communicators.vocab_gather import VocabGather
 
 logger = logging.getLogger(__name__)
-
-_FP8_DTYPE = torch.float8_e4m3fn
-_FP8_MAX = 448.0
-
-
-def _fp8_quant_per_row(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Per-row (dim=-1) symmetric fp8 quant. Returns (fp8 tensor, float32 scale [rows,1])."""
-    amax = x.abs().amax(dim=-1, keepdim=True).to(torch.float32).clamp_(min=1e-6)
-    scale = amax / _FP8_MAX
-    x_fp8 = (x.to(torch.float32) / scale).clamp_(-_FP8_MAX, _FP8_MAX).to(_FP8_DTYPE)
-    return x_fp8, scale
-
-
-def _fp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
-    """logits = hidden @ weight.T computed in fp8 via torch._scaled_mm."""
-    weight = lm_head.weight  # [N(vocab_slice), K(hidden)]
-    w_fp8 = getattr(lm_head, "_fp8_weight_cache", None)
-    w_scale = getattr(lm_head, "_fp8_wscale_cache", None)
-    if w_fp8 is None or w_fp8.shape != weight.shape:
-        w_fp8, w_scale = _fp8_quant_per_row(weight)  # [N,K], [N,1]
-        lm_head._fp8_weight_cache = w_fp8
-        lm_head._fp8_wscale_cache = w_scale
-    h_fp8, h_scale = _fp8_quant_per_row(hidden)  # [M,K], [M,1]
-    # a=[M,K] fp8, b=[K,N] fp8 (col-major via .t()); scale_a per-row [M,1],
-    # scale_b per-col [1,N]. Output cast back to hidden dtype.
-    return torch._scaled_mm(
-        h_fp8,
-        w_fp8.t(),
-        scale_a=h_scale,
-        scale_b=w_scale.t(),
-        out_dtype=hidden.dtype,
-    )
 
 
 def _mxfp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:

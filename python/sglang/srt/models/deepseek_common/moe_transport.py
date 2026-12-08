@@ -1,6 +1,7 @@
 """MoE operand transport and completion, preserving source residual rows."""
 
 from contextlib import contextmanager, nullcontext
+from typing import Optional
 
 import torch
 
@@ -38,6 +39,21 @@ from sglang.srt.utils import get_bool_env_var, is_hip
 
 _is_hip = is_hip()
 SHARED_EXPERT_LOCAL = get_bool_env_var("SGLANG_DP_SHARED_EXPERT_LOCAL")
+_SHARED_EXPERT_STREAMS: dict[int, torch.cuda.Stream] = {}
+
+
+def get_shared_expert_stream(device: torch.device) -> Optional[torch.cuda.Stream]:
+    if (
+        not envs.SGLANG_OPT_SM120_SHARED_EXPERT_OVERLAP.get()
+        or device.type != "cuda"
+    ):
+        return None
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    stream = _SHARED_EXPERT_STREAMS.get(idx)
+    if stream is None and not torch.cuda.is_current_stream_capturing():
+        stream = torch.cuda.Stream(device=device)
+        _SHARED_EXPERT_STREAMS[idx] = stream
+    return stream
 
 
 def shared_expert_runs_locally(moe):
@@ -162,6 +178,7 @@ class MoeRowTransport(ComputeTransport):
         # A replicated shared expert can run on local rows before the gather;
         # its output is added after returning the routed experts' local slice.
         _shared_local = None
+        _se_stream = None
         do_shared_local = _use_tp_moe_gather and shared_expert_runs_locally(moe)
         if _use_cp:
             moe_a2a_backend = get_moe_a2a_backend()
@@ -184,7 +201,21 @@ class MoeRowTransport(ComputeTransport):
                 hidden_states,
             )
             if do_shared_local and local_hidden_states.shape[0] > 0:
-                _shared_local = moe._forward_shared_experts(local_hidden_states)
+                # Restrict side-stream overlap to attn_tp_size == 1 non-HIP
+                # gather where dp_gather_replicate never mutates
+                # local_hidden_states in place (attn_tp > 1 zeros/reduce-scatters
+                # local inputs; HIP masks DP pad rows in place).
+                if get_parallel().attn_tp_size == 1 and not _is_hip:
+                    _se_stream = get_shared_expert_stream(local_hidden_states.device)
+                if _se_stream is not None:
+                    cur_stream = torch.cuda.current_stream(local_hidden_states.device)
+                    local_hidden_states.record_stream(_se_stream)
+                    _se_stream.wait_stream(cur_stream)
+                    with torch.cuda.stream(_se_stream):
+                        _shared_local = moe._forward_shared_experts(local_hidden_states)
+                    _shared_local.record_stream(cur_stream)
+                else:
+                    _shared_local = moe._forward_shared_experts(local_hidden_states)
             # Pad rows are not refreshed during graph replay. Stale bf16-max
             # values can overflow the MoE and contaminate the combine output.
             if _is_hip:
@@ -219,6 +250,7 @@ class MoeRowTransport(ComputeTransport):
         self._use_reduce_scatter = _use_reduce_scatter
         self.mlp_reduce_scatter = mlp_reduce_scatter
         self._shared_local = _shared_local
+        self._se_stream = _se_stream
         self.do_shared_local = do_shared_local
         self._a2a_scatter_chunks = _a2a_scatter_chunks
         self.gathered_rows = gathered_rows
@@ -262,6 +294,11 @@ class MoeRowTransport(ComputeTransport):
             else:
                 hidden_states = attn_cp_interleave_reduce_scatter(hidden_states)
         elif _use_tp_moe_gather:
+            if self._se_stream is not None:
+                torch.cuda.current_stream(hidden_states.device).wait_stream(
+                    self._se_stream
+                )
+                self._se_stream = None
             hidden_states, global_hidden_states = (
                 get_local_dp_buffer(get_parallel().tp_group),
                 hidden_states,

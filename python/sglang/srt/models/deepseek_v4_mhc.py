@@ -398,9 +398,10 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
 
     parts = bf16_parts = None
     hopper_medium = get_platform().is_sm90 and 32 <= x_flat.shape[0] < 4096
+    min_rows = 12 if get_platform().is_sm120 else 32
     if (
         x.is_cuda
-        and x_flat.shape[0] >= 32
+        and x_flat.shape[0] >= min_rows
         and x_flat.is_contiguous()
         and (
             get_platform().is_sm100 or get_platform().is_sm90 or get_platform().is_sm120
@@ -412,7 +413,7 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
 
     bf16_decode_grid = (
         bf16_parts is not None
-        and get_platform().is_sm100
+        and (get_platform().is_sm100 or get_platform().is_sm120)
         and get_platform().device_sm != 107
         and x_flat.shape[0] <= 256
     )

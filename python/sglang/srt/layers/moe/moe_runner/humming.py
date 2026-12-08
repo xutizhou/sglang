@@ -14,8 +14,13 @@ from sglang.kernels.ops.moe.ep_moe_kernels import (
     moe_permute_with_scale,
     moe_unpermute,
 )
+from sglang.kernels.ops.moe.humming_scatter_idx import (
+    build_humming_scatter_idx,
+    warmup_humming_scatter_idx,
+)
 from sglang.kernels.ops.moe.moe_fused_mul_sum import moe_fused_mul_sum
 from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.layers.moe.moe_runner.base import (
     MoeQuantInfo,
     MoeRunnerConfig,
@@ -184,6 +189,8 @@ class HummingRunnerCore(MoeRunnerCore):
         self.layer: torch.nn.Module | None = None
         self.humming_gemm_configs = {}
         HummingRunnerCore.runner_cores[id(self)] = self
+        if envs.SGLANG_OPT_SM120_HUMMING_FUSED_ACT_QUANT.get():
+            warmup_humming_scatter_idx(self.num_experts)
 
     @property
     def runner_backend(self) -> MoeRunnerBackend:
@@ -229,7 +236,14 @@ class HummingRunnerCore(MoeRunnerCore):
         if expected_m is not None:
             return expected_m * self.num_experts
 
-        # TODO: update for EP and DP
+        # On SM120, scale global token-expert pairs to local EP experts so
+        # Humming selects the right M-tile and avoids EP-size over-padding.
+        if get_platform().is_sm120 and self.global_num_experts > self.num_experts:
+            return max(
+                1,
+                (topk_ids.nelement() * self.num_experts + self.global_num_experts - 1)
+                // self.global_num_experts,
+            )
         return topk_ids.nelement()
 
     def get_buffer_metas(
@@ -307,11 +321,13 @@ class HummingRunnerCore(MoeRunnerCore):
             },
         }
 
+        fused_act_quant = self._use_fused_indexed_act_quant(gemm_type)
         required_buffers = []
         if gate_up_dtype.num_bits != 16:
             required_buffers.append("quanted_gate_up_input")
         required_buffers.append("gate_up_output")
-        required_buffers.append("activation_output")
+        if not (fused_act_quant and down_dtype.num_bits != 16):
+            required_buffers.append("activation_output")
         if down_dtype.num_bits != 16:
             required_buffers.append("quanted_down_input")
         required_buffers.append("down_output")
@@ -467,6 +483,15 @@ class HummingRunnerCore(MoeRunnerCore):
         weight_schemas = getattr(self.layer, "weight_schemas", {})
         weight_schema = weight_schemas.get(sublayer_name)
         return getattr(weight_schema, "hadamard_block_size", 0) or 0
+
+    def _use_fused_indexed_act_quant(self, gemm_type: HummingGemmType) -> bool:
+        return (
+            envs.SGLANG_OPT_SM120_HUMMING_FUSED_ACT_QUANT.get()
+            and get_platform().is_sm120
+            and gemm_type == HummingGemmType.INDEXED
+            and self.activation == "silu"
+            and self._get_hadamard_block_size("w2") <= 1
+        )
 
     def _grouped_masked_act_quant(
         self,
@@ -640,16 +665,67 @@ class HummingRunnerCore(MoeRunnerCore):
             **moe_kwargs1,
         )
 
-        self.apply_activation(
-            inputs=buffers["gate_up_output"],
-            outputs=buffers["activation_output"],
-        )
+        if self._use_fused_indexed_act_quant(HummingGemmType.INDEXED):
+            w2_meta = self.layer.humming_metas["w2"]
+            quant_mode = w2_meta.input_quant_mode
+            token_scales = None
+            if quant_mode.has_tensor_scale:
+                scale_name = (
+                    w2_meta.input_scale_2_name
+                    if quant_mode.has_secondary_scale
+                    else w2_meta.input_scale_name
+                )
+                token_scales = getattr(self.layer, scale_name, None)
+                if token_scales is None:
+                    raise ValueError(f"Humming w2 requires {scale_name}")
+            if self.num_experts != self.global_num_experts:
+                scatter_idx = build_humming_scatter_idx(topk_ids, self.num_experts)
+                layout = "scatter"
+            else:
+                scatter_idx = None
+                layout = "normal"
+            out_buf = (
+                buffers["quanted_down_input"]
+                if "quanted_down_input" in buffers
+                else buffers["activation_output"]
+            )
+            if self.swiglu_limit is not None:
+                lim = repr(float(self.swiglu_limit))
+                act_impl = (
+                    f"(fminf(a, {lim}f) / (1.0f + expf(-fminf(a, {lim}f))))"
+                    f" * fmaxf(fminf(b, {lim}f), -{lim}f)"
+                )
+            else:
+                act_impl = "a / (1.0f + expf(-a)) * b"
+            inputs, group_scales, token_scales = HummingMethod.may_process_input(
+                layer=self.layer,
+                inputs=buffers["gate_up_output"],
+                outputs=out_buf,
+                token_scales=token_scales,
+                activation_type="binary_split",
+                activation_impl=act_impl,
+                layout=layout,
+                scatter_idx=scatter_idx,
+                m_major_scale=False,
+                sublayer_name="w2",
+            )
+            input_scale = (
+                group_scales if quant_mode.has_group_scale else token_scales
+            )
+            input_scale_2 = (
+                token_scales if quant_mode.has_secondary_scale else None
+            )
+        else:
+            self.apply_activation(
+                inputs=buffers["gate_up_output"],
+                outputs=buffers["activation_output"],
+            )
 
-        inputs, input_scale, input_scale_2 = self._prepare_input(
-            inputs=buffers["activation_output"],
-            quanted_input=buffers.get("quanted_down_input"),
-            sublayer_name="w2",
-        )
+            inputs, input_scale, input_scale_2 = self._prepare_input(
+                inputs=buffers["activation_output"],
+                quanted_input=buffers.get("quanted_down_input"),
+                sublayer_name="w2",
+            )
 
         HummingMethod.forward_layer(
             layer=self.layer,

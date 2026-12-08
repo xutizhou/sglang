@@ -18,8 +18,12 @@ from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
     topk_among_blocks,
 )
 from sglang.kernels.ops.attention.dsv4.candidate_table import CANDIDATE_BLOCK_SIZE
-from sglang.kernels.ops.attention.dsv4.index_logits import FLAT_LOGITS_WIDTH_ALIGN
+from sglang.kernels.ops.attention.dsv4.index_logits import (
+    FLAT_LOGITS_WIDTH_ALIGN,
+    deep_gemm_fp4_paged_mqa_logits,
+)
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsv4.indexer import topk_transform_paged_from_metadata
 from sglang.srt.runtime_context import get_platform
 
 from .scoring import (
@@ -27,6 +31,7 @@ from .scoring import (
     PagedDecodeScores,
     decode_scores,
     dense_prefill_topk,
+    get_deep_gemm_decode_data,
     get_deep_gemm_prefill_data,
     prefill_requests,
     score_tiles,
@@ -122,7 +127,101 @@ class DenseBlocksBackend:
                 return
         self._torch_consume_prefill(inputs, published)
 
+    def _can_use_sm120_deep_gemm_decode(self, inputs: DecodeInputs) -> bool:
+        return (
+            envs.SGLANG_OPT_SM120_DEEPGEMM_CANDIDATE_DECODE.get()
+            and get_platform().is_sm120
+            and self.block_size == 8
+            and inputs.paged_metadata is not None
+            and inputs.paged_metadata.deep_gemm_metadata is not None
+            and inputs.req_rows.shape[0] > 0
+            and inputs.paged_metadata.max_compressed_seq_len > 0
+            and inputs.indexer.n_local_heads == inputs.indexer.n_heads
+        )
+
+    @staticmethod
+    def _gather_paged_indices_from_raw(
+        raw: torch.Tensor,
+        page_table: torch.Tensor,
+        compressed_page_size: int,
+    ) -> torch.Tensor:
+        max_pages = page_table.shape[1]
+        page_idx = (raw // compressed_page_size).clamp(0, max_pages - 1)
+        offset = raw - page_idx * compressed_page_size
+        phys_pages = torch.gather(
+            page_table[: raw.shape[0]], dim=1, index=page_idx.to(torch.int64)
+        )
+        page_indices = (phys_pages * compressed_page_size + offset).to(torch.int32)
+        return page_indices.masked_fill_(raw < 0, -1)
+
+    @staticmethod
+    def _sm120_deep_gemm_chunk_logits(data, metadata, rows, plan):
+        q, lens, table, indices = data.paged_logits_args(metadata, rows)
+        logits = deep_gemm_fp4_paged_mqa_logits(
+            q,
+            data.k_cache,
+            data.weights[rows],
+            lens,
+            table,
+            plan,
+            metadata.max_compressed_seq_len,
+            indices=indices,
+        )
+        row_lens = metadata.compressed_seq_lens[rows].reshape(-1).to(torch.int32)
+        return logits, row_lens
+
+    def _sm120_deep_gemm_publish_decode(self, inputs: DecodeInputs) -> BlockIds:
+        data = get_deep_gemm_decode_data(inputs, self.token_to_kv_pool)
+        metadata = inputs.paged_metadata
+        is_chunked = isinstance(metadata.deep_gemm_metadata, list)
+        topk_plans = metadata.topk_metadata_chunks if is_chunked else None
+        block_chunks = []
+        for chunk_idx, (rows, plan) in enumerate(metadata.row_chunks()):
+            logits, row_lens = self._sm120_deep_gemm_chunk_logits(
+                data, metadata, rows, plan
+            )
+            block_chunks.append(
+                amax_topk_blocks(
+                    logits, row_lens, (row_lens + 7) // 8, self.topk_blocks
+                )
+            )
+            topk_transform_paged_from_metadata(
+                logits,
+                metadata,
+                inputs.out_page_indices,
+                rows=rows if is_chunked else None,
+                topk_metadata=(
+                    topk_plans[chunk_idx] if topk_plans is not None else None
+                ),
+            )
+        blocks = torch.cat(block_chunks, dim=0) if is_chunked else block_chunks[0]
+        return BlockIds(blocks=blocks)
+
+    def _sm120_deep_gemm_consume_decode(
+        self, inputs: DecodeInputs, published: BlockIds
+    ) -> None:
+        data = get_deep_gemm_decode_data(inputs, self.token_to_kv_pool)
+        metadata = inputs.paged_metadata
+        k = inputs.out_page_indices.shape[1]
+        for rows, plan in metadata.row_chunks():
+            logits, row_lens = self._sm120_deep_gemm_chunk_logits(
+                data, metadata, rows, plan
+            )
+            raw = topk_among_blocks(
+                logits,
+                row_lens,
+                published.blocks[rows],
+                k,
+                block_size=self.block_size,
+            )
+            page_indices = self._gather_paged_indices_from_raw(
+                raw, metadata.page_table[rows], metadata.compressed_page_size
+            )
+            inputs.out_page_indices[rows].copy_(page_indices)
+
     def publish_decode(self, inputs: DecodeInputs):
+        if self._can_use_sm120_deep_gemm_decode(inputs):
+            return self._sm120_deep_gemm_publish_decode(inputs)
         d = decode_scores(
             inputs=inputs,
             token_to_kv_pool=self.token_to_kv_pool,
@@ -156,6 +255,13 @@ class DenseBlocksBackend:
         inputs: DecodeInputs,
         published: Optional[BlockIds],
     ) -> None:
+        if (
+            self._can_use_sm120_deep_gemm_decode(inputs)
+            and published is not None
+            and published.blocks is not None
+        ):
+            self._sm120_deep_gemm_consume_decode(inputs, published)
+            return
         d = decode_scores(
             inputs=inputs,
             token_to_kv_pool=self.token_to_kv_pool,

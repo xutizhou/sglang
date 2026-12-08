@@ -559,6 +559,28 @@ class GroupCoordinator:
                 device=self.device,
             )
 
+        self._b12x_twoshot_handle = None
+        if (
+            envs.SGLANG_OPT_SM120_B12X_TWOSHOT.get()
+            and self.world_size == 8
+            and self.unique_name.startswith("tp:")
+            and self.device is not None
+        ):
+            from sglang.srt.runtime_context import get_platform
+
+            if get_platform().is_sm120:
+                from sglang.srt.distributed.device_communicators.b12x_twoshot import (
+                    B12XTwoShotHandle,
+                )
+
+                self._b12x_twoshot_handle = B12XTwoShotHandle(
+                    self.cpu_group,
+                    self.device,
+                    self.world_size,
+                    max_rows_per_rank=envs.SGLANG_OPT_SM120_B12X_TWOSHOT_MAX_ROWS.get(),
+                    two_island_min_rows=envs.SGLANG_OPT_SM120_B12X_TWOSHOT_2ISLAND_MIN_ROWS.get(),
+                )
+
         # Create communicator for other hardware backends
         from sglang.srt.distributed.device_communicators.hpu_communicator import (
             HpuCommunicator,
@@ -1175,6 +1197,55 @@ class GroupCoordinator:
             reduce_scatter_single(output, input, group=self.device_group)
         return output
 
+    def _get_b12x_twoshot(self, tensor: torch.Tensor):
+        handle = self._b12x_twoshot_handle
+        if (
+            handle is None
+            or envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
+            or tensor.dtype != torch.bfloat16
+            or tensor.ndim != 2
+            or tensor.shape[1] != handle.row_elems
+            or not tensor.is_cuda
+        ):
+            return None
+        return handle
+
+    def _maybe_b12x_reduce_scatter(
+        self, output: torch.Tensor, inp: torch.Tensor
+    ) -> bool:
+        handle = self._get_b12x_twoshot(inp)
+        if handle is None:
+            return False
+        m_local = output.shape[0]
+        if (
+            m_local <= 0
+            or m_local > handle.max_rows_per_rank
+            or inp.shape[0] != m_local * self.world_size
+            or not output.is_contiguous()
+            or output.dtype != torch.bfloat16
+        ):
+            return False
+        handle.reduce_scatter(output, inp)
+        return True
+
+    def _maybe_b12x_all_gather(
+        self, output: torch.Tensor, inp: torch.Tensor
+    ) -> bool:
+        handle = self._get_b12x_twoshot(inp)
+        if handle is None:
+            return False
+        m_local = inp.shape[0]
+        if (
+            m_local <= 0
+            or m_local > handle.max_rows_per_rank
+            or output.shape[0] != m_local * self.world_size
+            or not output.is_contiguous()
+            or output.dtype != torch.bfloat16
+        ):
+            return False
+        handle.all_gather(output, inp)
+        return True
+
     def reduce_scatter_tensor(self, output: torch.Tensor, input: torch.Tensor):
         if envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get():
             assert input.numel() == output.numel() * self.world_size
@@ -1188,6 +1259,8 @@ class GroupCoordinator:
             )
         elif _is_cpu:
             self._reduce_scatter_tensor(output, input)
+        elif self._maybe_b12x_reduce_scatter(output, input):
+            return
         elif self._maybe_aiter_reduce_scatter(output, input):
             return
         else:
@@ -1321,7 +1394,12 @@ class GroupCoordinator:
             else:
                 assert output.shape == output_shape
 
-            pynccl_comm.reduce_scatter(output, input_, sizes=sizes)
+            equal_sizes = sizes is None or len(set(sizes)) == 1
+            if equal_sizes and self._maybe_b12x_reduce_scatter(output, input_):
+                return output
+            pynccl_comm.reduce_scatter(
+                output, input_, sizes=None if equal_sizes else sizes
+            )
             return output
 
     def _all_gather_into_tensor(self, output: torch.Tensor, input: torch.Tensor):
@@ -1402,6 +1480,8 @@ class GroupCoordinator:
     def all_gather_into_tensor(self, output: torch.Tensor, input: torch.Tensor):
         if _is_cpu:
             self._all_gather_into_tensor(output, input)
+        elif self._maybe_b12x_all_gather(output, input):
+            return
         else:
             # NPU, XPU, and CUDA all go through reg_all_gather_into_tensor (custom_op)
             # to stay opaque to Dynamo. Calling torch.distributed.all_gather_into_tensor
@@ -2124,8 +2204,11 @@ class GroupCoordinator:
         return tensor
 
     def destroy(self):
-        # Must precede destroy_process_group(): FlashInfer's workspace
-        # teardown collectives on the group it was built with.
+        # Must precede destroy_process_group(): FlashInfer's workspace and b12x
+        # PCIe runtimes run teardown collectives on the group they were built with.
+        if getattr(self, "_b12x_twoshot_handle", None) is not None:
+            self._b12x_twoshot_handle.close()
+            self._b12x_twoshot_handle = None
         if self.pcie_ipc_comm is not None:
             self.pcie_ipc_comm.destroy()
             self.pcie_ipc_comm = None
