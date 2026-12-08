@@ -179,7 +179,6 @@ class MoeRowTransport(ComputeTransport):
         # its output is added after returning the routed experts' local slice.
         _shared_local = None
         _se_stream = None
-        _use_paired_2isl = False
         do_shared_local = _use_tp_moe_gather and shared_expert_runs_locally(moe)
         if _use_cp:
             moe_a2a_backend = get_moe_a2a_backend()
@@ -221,37 +220,9 @@ class MoeRowTransport(ComputeTransport):
             # values can overflow the MoE and contaminate the combine output.
             if _is_hip:
                 _mask_dp_pad_rows(local_hidden_states, forward_batch)
-            # Row-independent MoE layers can keep b12x 2-island paired row order
-            # across AG -> MoE -> RS and skip both intermediate transposes, but
-            # only when both gather and reduce-scatter are guaranteed to run on
-            # the same b12x paired handle.
-            b12x_ts = getattr(get_parallel().tp_group, "_b12x_twoshot_handle", None)
-            _use_paired_2isl = (
-                b12x_ts is not None
-                and envs.SGLANG_OPT_SM120_B12X_TWOSHOT_PAIRED.get()
-                and not envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
-                # mask_dp_pad_moe_topk_ids indexes counts in rank order [0..7],
-                # which does not match paired 2-island row order [0,4,1,5,2,6,3,7].
-                and not envs.SGLANG_OPT_MASK_DP_PAD_MOE.get()
-                and _use_reduce_scatter
-                and not should_use_dp_reduce_scatterv()
-                and not _use_reduce_scatterv
-                and not getattr(moe, "is_hash", False)
-                and getattr(
-                    getattr(moe, "gate", None), "e_score_correction_bias_vl", None
-                )
-                is None
-                and b12x_ts.supports_paired_for_local_rows(local_hidden_states)
-            )
-            paired_ctx = (
-                b12x_ts.paired_layout(True)
-                if _use_paired_2isl
-                else nullcontext()
-            )
-            with paired_ctx:
-                # self_attn has already reduced across attention TP, so these hidden
-                # states are replicated and must not be summed by a partial gather.
-                dp_gather_replicate(hidden_states, local_hidden_states, forward_batch)
+            # self_attn has already reduced across attention TP, so these hidden
+            # states are replicated and must not be summed by a partial gather.
+            dp_gather_replicate(hidden_states, local_hidden_states, forward_batch)
         _a2a_scatter_chunks = None
         if _use_tp_attn_a2a_scatter:
             s, r = get_parallel().attn_tp_size, get_parallel().attn_tp_rank
@@ -280,7 +251,6 @@ class MoeRowTransport(ComputeTransport):
         self.mlp_reduce_scatter = mlp_reduce_scatter
         self._shared_local = _shared_local
         self._se_stream = _se_stream if _use_tp_moe_gather else None
-        self._use_paired_2isl = _use_paired_2isl if _use_tp_moe_gather else False
         self.do_shared_local = do_shared_local
         self._a2a_scatter_chunks = _a2a_scatter_chunks
         self.gathered_rows = gathered_rows
@@ -340,18 +310,7 @@ class MoeRowTransport(ComputeTransport):
                     sizes=get_dp_global_num_tokens(),
                 )
             elif _use_reduce_scatter:
-                b12x_ts = (
-                    getattr(get_parallel().tp_group, "_b12x_twoshot_handle", None)
-                    if self._use_paired_2isl
-                    else None
-                )
-                paired_ctx = (
-                    b12x_ts.paired_layout(True)
-                    if b12x_ts is not None
-                    else nullcontext()
-                )
-                with paired_ctx:
-                    dp_reduce_scatter_tensor(hidden_states, global_hidden_states)
+                dp_reduce_scatter_tensor(hidden_states, global_hidden_states)
             else:
                 dp_scatter(hidden_states, global_hidden_states, forward_batch)
             if _shared_local is not None:

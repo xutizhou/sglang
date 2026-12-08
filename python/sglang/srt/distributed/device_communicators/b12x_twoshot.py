@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
-from typing import Iterator
-
 import torch
 import torch.distributed as dist
 
@@ -48,9 +45,7 @@ class B12XTwoShotHandle:
 
     Supports both flat 8-GPU two-shot collectives and a 2-island (2x4) hierarchy
     that reduces cross-NUMA PCIe traffic by 4x once per-rank rows reach
-    ``two_island_min_rows``. When ``paired_layout`` is active across a
-    row-independent MoE block, all_gather keeps the 2-island paired row order
-    and reduce_scatter inverts it directly without intermediate transposes.
+    ``two_island_min_rows``.
     """
 
     def __init__(
@@ -58,13 +53,12 @@ class B12XTwoShotHandle:
         cpu_group,
         device: torch.device,
         world_size: int,
-        row_elems: int,
-        max_rows_per_rank: int,
+        row_elems: int = 5120,
+        max_rows_per_rank: int = 128,
         *,
         threads: int = 512,
         blocks: int = 64,
         two_island_min_rows: int = 0,
-        paired_enabled: bool = False,
     ) -> None:
         import b12x
         from b12x.preparation import PreparedCall, prepare_default
@@ -76,8 +70,6 @@ class B12XTwoShotHandle:
         self.threads = threads
         self.blocks = blocks
         self.two_island_min_rows = two_island_min_rows
-        self.paired_enabled = paired_enabled
-        self._paired_active = False
         self.quant_fp8 = sgl_per_token_quant_fp8
         self.ts = None
         self.ts4 = None
@@ -315,30 +307,6 @@ class B12XTwoShotHandle:
         )
         return plan
 
-    def supports_paired_for_local_rows(self, local_tensor: torch.Tensor) -> bool:
-        """Return True iff both AG and RS for ``local_tensor`` will execute on this paired handle."""
-        return (
-            self.paired_enabled
-            and self.ts4 is not None
-            and local_tensor.is_cuda
-            and local_tensor.dtype == torch.bfloat16
-            and local_tensor.ndim == 2
-            and local_tensor.shape[1] == self.row_elems
-            and self.two_island_min_rows <= local_tensor.shape[0] <= self.max_rows_per_rank
-        )
-
-    @contextmanager
-    def paired_layout(self, enabled: bool) -> Iterator[None]:
-        if not (enabled and self.paired_enabled):
-            yield
-            return
-        prev = self._paired_active
-        self._paired_active = True
-        try:
-            yield
-        finally:
-            self._paired_active = prev
-
     def all_gather(self, output: torch.Tensor, inp: torch.Tensor) -> None:
         m = inp.shape[0]
         capturing = torch.cuda.is_current_stream_capturing()
@@ -363,19 +331,6 @@ class B12XTwoShotHandle:
             q2 = self.q_buf[: m * 2]
             s2 = self.s_buf[: m * 2]
             self.quant_fp8(ma, q2, s2)
-            if self.paired_enabled and self._paired_active:
-                _run_twoshot(
-                    self.ts4,
-                    "all_gather_fp8",
-                    q2,
-                    s2,
-                    out=output,
-                    plan=self.p_ag4,
-                    threads=self.threads,
-                    block_limit=self.blocks,
-                    capturing=capturing,
-                )
-                return
             raw = self.out_ag_tmp[: m * 8]
             _run_twoshot(
                 self.ts4,
@@ -415,41 +370,28 @@ class B12XTwoShotHandle:
 
         if self.ts4 is not None and (m_total // 8) >= self.two_island_min_rows:
             m = m_total // 8
-            if self.paired_enabled and self._paired_active:
-                _run_twoshot(
-                    self.ts4,
-                    "reduce_scatter_fp8",
-                    q,
-                    s,
-                    out=self.mid_rs[: m * 2],
-                    plan=self.p_rs4,
-                    threads=self.threads,
-                    block_limit=self.blocks,
-                    capturing=capturing,
-                )
-            else:
-                _run_twoshot(
-                    self.ts4,
-                    "reduce_scatter_fp8",
-                    self.q_buf[: m * 4],
-                    self.s_buf[: m * 4],
-                    out=self.mid_rs[:m],
-                    plan=self.p_rs4,
-                    threads=self.threads,
-                    block_limit=self.blocks,
-                    capturing=capturing,
-                )
-                _run_twoshot(
-                    self.ts4,
-                    "reduce_scatter_fp8",
-                    self.q_buf[m * 4 : m * 8],
-                    self.s_buf[m * 4 : m * 8],
-                    out=self.mid_rs[m : m * 2],
-                    plan=self.p_rs4,
-                    threads=self.threads,
-                    block_limit=self.blocks,
-                    capturing=capturing,
-                )
+            _run_twoshot(
+                self.ts4,
+                "reduce_scatter_fp8",
+                self.q_buf[: m * 4],
+                self.s_buf[: m * 4],
+                out=self.mid_rs[:m],
+                plan=self.p_rs4,
+                threads=self.threads,
+                block_limit=self.blocks,
+                capturing=capturing,
+            )
+            _run_twoshot(
+                self.ts4,
+                "reduce_scatter_fp8",
+                self.q_buf[m * 4 : m * 8],
+                self.s_buf[m * 4 : m * 8],
+                out=self.mid_rs[m : m * 2],
+                plan=self.p_rs4,
+                threads=self.threads,
+                block_limit=self.blocks,
+                capturing=capturing,
+            )
             qp = self.q_pair[: m * 2]
             sp = self.s_pair[: m * 2]
             self.quant_fp8(self.mid_rs[: m * 2], qp, sp)

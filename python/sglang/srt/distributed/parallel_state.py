@@ -577,12 +577,8 @@ class GroupCoordinator:
                     self.cpu_group,
                     self.device,
                     self.world_size,
-                    envs.SGLANG_OPT_SM120_B12X_TWOSHOT_HIDDEN.get(),
-                    envs.SGLANG_OPT_SM120_B12X_TWOSHOT_MAX_ROWS.get(),
-                    threads=envs.SGLANG_OPT_SM120_B12X_TWOSHOT_THREADS.get(),
-                    blocks=envs.SGLANG_OPT_SM120_B12X_TWOSHOT_BLOCKS.get(),
+                    max_rows_per_rank=envs.SGLANG_OPT_SM120_B12X_TWOSHOT_MAX_ROWS.get(),
                     two_island_min_rows=envs.SGLANG_OPT_SM120_B12X_TWOSHOT_2ISLAND_MIN_ROWS.get(),
-                    paired_enabled=envs.SGLANG_OPT_SM120_B12X_TWOSHOT_PAIRED.get(),
                 )
 
         # Create communicator for other hardware backends

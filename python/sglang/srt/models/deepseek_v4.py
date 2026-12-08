@@ -4894,7 +4894,6 @@ class DeepseekV4ForCausalLM(
         self.quant_config = quant_config
         self.wo_a_fp8 = wo_a_fp8_gemm_enabled(quant_config)
         self.use_npu_arch35_mxfp8_wo_a = use_npu_arch35_mxfp8_wo_a(quant_config)
-        self.use_b12x_wo_proj = b12x_wo_proj_enabled(quant_config, config)
         # The weight loader reads this after the build.
         self.num_fused_shared_experts = get_num_fused_shared_experts()
         self.vision = None
@@ -5572,9 +5571,8 @@ class DeepseekV4ForCausalLM(
         # Must mirror MQALayer.__init__'s `quantize_wo_a`: dequantizing wo_a here
         # while the layer allocated an FP8 parameter (or vice versa) fails the
         # weight loader's dtype check.
-        if not (
-            self.wo_a_fp8 or self.use_npu_arch35_mxfp8_wo_a or self.use_b12x_wo_proj
-        ):
+        use_b12x_wo = b12x_wo_proj_enabled(self.quant_config, self.config)
+        if not (self.wo_a_fp8 or self.use_npu_arch35_mxfp8_wo_a or use_b12x_wo):
             weights = _prepare_deepseek_v4_weights(weights, self.quant_config)
 
         stacked_params_mapping = DEEPSEEK_V4_STACKED_PARAMS_MAPPING
@@ -5627,11 +5625,7 @@ class DeepseekV4ForCausalLM(
             weight_names = []
             for name, loaded_weight in weights:
                 if (
-                    (
-                        self.wo_a_fp8
-                        or self.use_npu_arch35_mxfp8_wo_a
-                        or self.use_b12x_wo_proj
-                    )
+                    (self.wo_a_fp8 or self.use_npu_arch35_mxfp8_wo_a or use_b12x_wo)
                     and name.endswith(".wo_a.weight")
                     and loaded_weight.dtype != torch.float8_e4m3fn
                 ):

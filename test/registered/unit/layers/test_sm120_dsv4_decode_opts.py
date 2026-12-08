@@ -88,27 +88,12 @@ def test_humming_build_scatter_idx_matches_reference():
     assert out_empty.dtype == torch.int32
 
 
-def test_b12x_twoshot_paired_layout_and_deterministic_guard(monkeypatch):
+def test_b12x_twoshot_deterministic_guard():
     handle = object.__new__(B12XTwoShotHandle)
-    handle.paired_enabled = True
-    handle._paired_active = False
     handle.row_elems = 5120
     handle.max_rows_per_rank = 128
     handle.two_island_min_rows = 96
     handle.ts4 = object()
-
-    with handle.paired_layout(True):
-        assert handle._paired_active is True
-        with handle.paired_layout(True):
-            assert handle._paired_active is True
-        assert handle._paired_active is True
-    assert handle._paired_active is False
-
-    with pytest.raises(RuntimeError):
-        with handle.paired_layout(True):
-            assert handle._paired_active is True
-            raise RuntimeError("boom")
-    assert handle._paired_active is False
 
     # GroupCoordinator._get_b12x_twoshot must reject deterministic inference
     # even when SGLANG_USE_1STAGE_ALLREDUCE=0 is explicitly set.

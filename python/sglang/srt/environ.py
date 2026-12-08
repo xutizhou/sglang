@@ -1505,13 +1505,8 @@ class Envs:
     # Persistent PCIe FP8 two-shot all_gather / reduce_scatter via b12x.
     SGLANG_OPT_SM120_B12X_TWOSHOT = EnvBool(False)
     SGLANG_OPT_SM120_B12X_TWOSHOT_MAX_ROWS = EnvInt(128)
-    SGLANG_OPT_SM120_B12X_TWOSHOT_HIDDEN = EnvInt(5120)
-    SGLANG_OPT_SM120_B12X_TWOSHOT_THREADS = EnvInt(512)
-    SGLANG_OPT_SM120_B12X_TWOSHOT_BLOCKS = EnvInt(64)
     # Min per-rank rows to switch 8-GPU PCIe TwoShot to 2-island (4x2) hierarchy; 0 disables.
     SGLANG_OPT_SM120_B12X_TWOSHOT_2ISLAND_MIN_ROWS = EnvInt(0)
-    # Keep paired (2x4) row layout across row-independent MoE layers to skip AG/RS transposes.
-    SGLANG_OPT_SM120_B12X_TWOSHOT_PAIRED = EnvBool(False)
     # Fuse clamped-SiLU activation + MXFP8 quantization + EP scatter in Humming INDEXED MoE.
     SGLANG_OPT_SM120_HUMMING_FUSED_ACT_QUANT = EnvBool(False)
     # Overlap local DP shared experts on a dedicated CUDA stream across DP gather + routed MoE.

@@ -157,56 +157,42 @@ class DenseBlocksBackend:
     def _sm120_deep_gemm_publish_decode(self, inputs: DecodeInputs) -> BlockIds:
         data = get_deep_gemm_decode_data(inputs, self.token_to_kv_pool)
         metadata = inputs.paged_metadata
-        if isinstance(metadata.deep_gemm_metadata, list):
-            topk_plans = metadata.topk_metadata_chunks
-            block_chunks = []
-            for chunk_idx, (rows, plan) in enumerate(metadata.row_chunks()):
-                q, lens, table, indices = data.paged_logits_args(metadata, rows)
-                logits = deep_gemm_fp4_paged_mqa_logits(
-                    q,
-                    data.k_cache,
-                    data.weights[rows],
-                    lens,
-                    table,
-                    plan,
-                    metadata.max_compressed_seq_len,
-                    indices=indices,
-                )
-                row_lens = metadata.compressed_seq_lens[rows].reshape(-1).to(torch.int32)
-                block_chunks.append(
-                    amax_topk_blocks(
-                        logits, row_lens, (row_lens + 7) // 8, self.topk_blocks
-                    )
-                )
-                topk_transform_paged_from_metadata(
-                    logits,
-                    metadata,
-                    inputs.out_page_indices,
-                    rows=rows,
-                    topk_metadata=(
-                        topk_plans[chunk_idx] if topk_plans is not None else None
-                    ),
-                )
-            return BlockIds(blocks=torch.cat(block_chunks, dim=0))
-
-        q, lens, table, indices = data.paged_logits_args(metadata)
-        logits = deep_gemm_fp4_paged_mqa_logits(
-            q,
-            data.k_cache,
-            data.weights,
-            lens,
-            table,
-            metadata.deep_gemm_metadata,
-            metadata.max_compressed_seq_len,
-            indices=indices,
+        is_chunked = isinstance(metadata.deep_gemm_metadata, list)
+        chunks = (
+            list(metadata.row_chunks())
+            if is_chunked
+            else [(slice(None), metadata.deep_gemm_metadata)]
         )
-        row_lens = metadata.compressed_seq_lens.reshape(-1).to(torch.int32)
-        blocks = amax_topk_blocks(
-            logits, row_lens, (row_lens + 7) // 8, self.topk_blocks
-        )
-        topk_transform_paged_from_metadata(
-            logits, metadata, inputs.out_page_indices, None
-        )
+        topk_plans = metadata.topk_metadata_chunks if is_chunked else None
+        block_chunks = []
+        for chunk_idx, (rows, plan) in enumerate(chunks):
+            q, lens, table, indices = data.paged_logits_args(metadata, rows)
+            logits = deep_gemm_fp4_paged_mqa_logits(
+                q,
+                data.k_cache,
+                data.weights[rows],
+                lens,
+                table,
+                plan,
+                metadata.max_compressed_seq_len,
+                indices=indices,
+            )
+            row_lens = metadata.compressed_seq_lens[rows].reshape(-1).to(torch.int32)
+            block_chunks.append(
+                amax_topk_blocks(
+                    logits, row_lens, (row_lens + 7) // 8, self.topk_blocks
+                )
+            )
+            topk_transform_paged_from_metadata(
+                logits,
+                metadata,
+                inputs.out_page_indices,
+                rows=rows if is_chunked else None,
+                topk_metadata=(
+                    topk_plans[chunk_idx] if topk_plans is not None else None
+                ),
+            )
+        blocks = torch.cat(block_chunks, dim=0) if is_chunked else block_chunks[0]
         return BlockIds(blocks=blocks)
 
     def _sm120_deep_gemm_consume_decode(
@@ -215,56 +201,35 @@ class DenseBlocksBackend:
         data = get_deep_gemm_decode_data(inputs, self.token_to_kv_pool)
         metadata = inputs.paged_metadata
         k = inputs.out_page_indices.shape[1]
-        if isinstance(metadata.deep_gemm_metadata, list):
-            for rows, plan in metadata.row_chunks():
-                q, lens, table, indices = data.paged_logits_args(metadata, rows)
-                logits = deep_gemm_fp4_paged_mqa_logits(
-                    q,
-                    data.k_cache,
-                    data.weights[rows],
-                    lens,
-                    table,
-                    plan,
-                    metadata.max_compressed_seq_len,
-                    indices=indices,
-                )
-                row_lens = metadata.compressed_seq_lens[rows].reshape(-1).to(torch.int32)
-                raw = topk_among_blocks(
-                    logits,
-                    row_lens,
-                    published.blocks[rows],
-                    k,
-                    block_size=self.block_size,
-                )
-                page_indices = self._gather_paged_indices_from_raw(
-                    raw, metadata.page_table[rows], metadata.compressed_page_size
-                )
-                inputs.out_page_indices[rows].copy_(page_indices)
-            return
-
-        q, lens, table, indices = data.paged_logits_args(metadata)
-        logits = deep_gemm_fp4_paged_mqa_logits(
-            q,
-            data.k_cache,
-            data.weights,
-            lens,
-            table,
-            metadata.deep_gemm_metadata,
-            metadata.max_compressed_seq_len,
-            indices=indices,
+        chunks = (
+            metadata.row_chunks()
+            if isinstance(metadata.deep_gemm_metadata, list)
+            else [(slice(None), metadata.deep_gemm_metadata)]
         )
-        row_lens = metadata.compressed_seq_lens.reshape(-1).to(torch.int32)
-        raw = topk_among_blocks(
-            logits,
-            row_lens,
-            published.blocks,
-            k,
-            block_size=self.block_size,
-        )
-        page_indices = self._gather_paged_indices_from_raw(
-            raw, metadata.page_table, metadata.compressed_page_size
-        )
-        inputs.out_page_indices.copy_(page_indices)
+        for rows, plan in chunks:
+            q, lens, table, indices = data.paged_logits_args(metadata, rows)
+            logits = deep_gemm_fp4_paged_mqa_logits(
+                q,
+                data.k_cache,
+                data.weights[rows],
+                lens,
+                table,
+                plan,
+                metadata.max_compressed_seq_len,
+                indices=indices,
+            )
+            row_lens = metadata.compressed_seq_lens[rows].reshape(-1).to(torch.int32)
+            raw = topk_among_blocks(
+                logits,
+                row_lens,
+                published.blocks[rows],
+                k,
+                block_size=self.block_size,
+            )
+            page_indices = self._gather_paged_indices_from_raw(
+                raw, metadata.page_table[rows], metadata.compressed_page_size
+            )
+            inputs.out_page_indices[rows].copy_(page_indices)
 
     def publish_decode(self, inputs: DecodeInputs):
         if self._can_use_sm120_deep_gemm_decode(inputs):

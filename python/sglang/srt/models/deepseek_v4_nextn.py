@@ -270,11 +270,6 @@ class DeepseekV4ForCausalLMNextN(DeepseekV4ForCausalLM):
         self.quant_config = quant_config
         self.wo_a_fp8 = wo_a_fp8_gemm_enabled(quant_config)
         self.use_npu_arch35_mxfp8_wo_a = use_npu_arch35_mxfp8_wo_a(quant_config)
-        from sglang.srt.layers.attention.dsv4.b12x_wo_proj import (
-            b12x_wo_proj_enabled,
-        )
-
-        self.use_b12x_wo_proj = b12x_wo_proj_enabled(quant_config, config)
         self.num_fused_shared_experts = get_num_fused_shared_experts()
 
         self.model = DeepseekV4ModelNextN(
