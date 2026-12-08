@@ -154,30 +154,32 @@ class DenseBlocksBackend:
         page_indices = (phys_pages * compressed_page_size + offset).to(torch.int32)
         return page_indices.masked_fill_(raw < 0, -1)
 
+    @staticmethod
+    def _sm120_deep_gemm_chunk_logits(data, metadata, rows, plan):
+        q, lens, table, indices = data.paged_logits_args(metadata, rows)
+        logits = deep_gemm_fp4_paged_mqa_logits(
+            q,
+            data.k_cache,
+            data.weights[rows],
+            lens,
+            table,
+            plan,
+            metadata.max_compressed_seq_len,
+            indices=indices,
+        )
+        row_lens = metadata.compressed_seq_lens[rows].reshape(-1).to(torch.int32)
+        return logits, row_lens
+
     def _sm120_deep_gemm_publish_decode(self, inputs: DecodeInputs) -> BlockIds:
         data = get_deep_gemm_decode_data(inputs, self.token_to_kv_pool)
         metadata = inputs.paged_metadata
         is_chunked = isinstance(metadata.deep_gemm_metadata, list)
-        chunks = (
-            list(metadata.row_chunks())
-            if is_chunked
-            else [(slice(None), metadata.deep_gemm_metadata)]
-        )
         topk_plans = metadata.topk_metadata_chunks if is_chunked else None
         block_chunks = []
-        for chunk_idx, (rows, plan) in enumerate(chunks):
-            q, lens, table, indices = data.paged_logits_args(metadata, rows)
-            logits = deep_gemm_fp4_paged_mqa_logits(
-                q,
-                data.k_cache,
-                data.weights[rows],
-                lens,
-                table,
-                plan,
-                metadata.max_compressed_seq_len,
-                indices=indices,
+        for chunk_idx, (rows, plan) in enumerate(metadata.row_chunks()):
+            logits, row_lens = self._sm120_deep_gemm_chunk_logits(
+                data, metadata, rows, plan
             )
-            row_lens = metadata.compressed_seq_lens[rows].reshape(-1).to(torch.int32)
             block_chunks.append(
                 amax_topk_blocks(
                     logits, row_lens, (row_lens + 7) // 8, self.topk_blocks
@@ -201,24 +203,10 @@ class DenseBlocksBackend:
         data = get_deep_gemm_decode_data(inputs, self.token_to_kv_pool)
         metadata = inputs.paged_metadata
         k = inputs.out_page_indices.shape[1]
-        chunks = (
-            metadata.row_chunks()
-            if isinstance(metadata.deep_gemm_metadata, list)
-            else [(slice(None), metadata.deep_gemm_metadata)]
-        )
-        for rows, plan in chunks:
-            q, lens, table, indices = data.paged_logits_args(metadata, rows)
-            logits = deep_gemm_fp4_paged_mqa_logits(
-                q,
-                data.k_cache,
-                data.weights[rows],
-                lens,
-                table,
-                plan,
-                metadata.max_compressed_seq_len,
-                indices=indices,
+        for rows, plan in metadata.row_chunks():
+            logits, row_lens = self._sm120_deep_gemm_chunk_logits(
+                data, metadata, rows, plan
             )
-            row_lens = metadata.compressed_seq_lens[rows].reshape(-1).to(torch.int32)
             raw = topk_among_blocks(
                 logits,
                 row_lens,

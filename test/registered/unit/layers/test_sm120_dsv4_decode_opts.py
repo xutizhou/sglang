@@ -63,10 +63,8 @@ def test_humming_estimate_local_valid_shape_m_ep_scaling(monkeypatch):
     tiny = torch.zeros((1, 1), dtype=torch.int32)
     assert runner.estimate_local_valid_shape_m(tiny) == 1
 
-    # Non-EP and legacy mocks without global_num_experts return full nelement.
+    # Non-EP returns full nelement.
     runner.global_num_experts = 32
-    assert runner.estimate_local_valid_shape_m(topk_ids) == 512
-    del runner.global_num_experts
     assert runner.estimate_local_valid_shape_m(topk_ids) == 512
 
 
@@ -92,8 +90,6 @@ def test_b12x_twoshot_deterministic_guard():
     handle = object.__new__(B12XTwoShotHandle)
     handle.row_elems = 5120
     handle.max_rows_per_rank = 128
-    handle.two_island_min_rows = 96
-    handle.ts4 = object()
 
     # GroupCoordinator._get_b12x_twoshot must reject deterministic inference
     # even when SGLANG_USE_1STAGE_ALLREDUCE=0 is explicitly set.
@@ -153,7 +149,7 @@ def test_dense_blocks_gather_paged_indices_from_raw():
     assert torch.equal(out, expected)
 
 
-def test_prequantize_fp8_lm_head_caches_and_guards_weight_updates(monkeypatch):
+def test_prequantize_fp8_lm_head_caches_and_guards_weight_updates():
     torch.manual_seed(0)
     lm_head = torch.nn.Linear(32, 16, bias=False, dtype=torch.bfloat16)
     w_fp8, w_scale_t = prequantize_fp8_lm_head(lm_head)
@@ -247,14 +243,16 @@ def test_dense_blocks_sm120_consume_grouped_verify_rows(monkeypatch):
         ],
         dtype=torch.int32,
     )
+    plan = object()
     metadata = SimpleNamespace(
         rows_per_request=3,
         compressed_seq_lens=seq_lens,
         page_table=page_table,
         compressed_page_size=4,
         deep_gemm_indices=None,
-        deep_gemm_metadata=object(),
+        deep_gemm_metadata=plan,
         max_compressed_seq_len=16,
+        row_chunks=lambda: [(slice(0, 6), plan)],
     )
     out_page_indices = torch.full((6, 4), -99, dtype=torch.int32)
     inputs = SimpleNamespace(

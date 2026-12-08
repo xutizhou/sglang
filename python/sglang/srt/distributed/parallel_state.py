@@ -1394,19 +1394,12 @@ class GroupCoordinator:
             else:
                 assert output.shape == output_shape
 
-            if (
-                (
-                    sizes is None
-                    or (
-                        len(sizes) == world_size
-                        and len(set(sizes)) == 1
-                        and sizes[0] == output.shape[0]
-                    )
-                )
-                and self._maybe_b12x_reduce_scatter(output, input_)
-            ):
+            equal_sizes = sizes is None or len(set(sizes)) == 1
+            if equal_sizes and self._maybe_b12x_reduce_scatter(output, input_):
                 return output
-            pynccl_comm.reduce_scatter(output, input_, sizes=sizes)
+            pynccl_comm.reduce_scatter(
+                output, input_, sizes=None if equal_sizes else sizes
+            )
             return output
 
     def _all_gather_into_tensor(self, output: torch.Tensor, input: torch.Tensor):

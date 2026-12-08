@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import torch
 import torch.distributed as dist
 
@@ -18,19 +20,9 @@ def _run_twoshot(
     block_limit: int,
     capturing: bool,
 ) -> None:
-    fn = getattr(ts, method)
-    if capturing:
-        with ts.capture(plan=plan):
-            fn(
-                payload,
-                scale,
-                out=out,
-                plan=plan,
-                threads=threads,
-                block_limit=block_limit,
-            )
-    else:
-        fn(
+    ctx = ts.capture(plan=plan) if capturing else nullcontext()
+    with ctx:
+        getattr(ts, method)(
             payload,
             scale,
             out=out,
@@ -61,7 +53,6 @@ class B12XTwoShotHandle:
         two_island_min_rows: int = 0,
     ) -> None:
         import b12x
-        from b12x.preparation import PreparedCall, prepare_default
         from sgl_kernel import sgl_per_token_quant_fp8
 
         self.world_size = world_size
@@ -114,8 +105,6 @@ class B12XTwoShotHandle:
                 self.q_buf[:sample_rows],
                 self.s_buf[:sample_rows],
                 dummy_out_ag,
-                prepare_default,
-                PreparedCall,
             )
             self.p_rs = self._plan_and_prepare(
                 pcie,
@@ -125,8 +114,6 @@ class B12XTwoShotHandle:
                 self.q_buf[: sample_rows * world_size],
                 self.s_buf[: sample_rows * world_size],
                 dummy_out_rs,
-                prepare_default,
-                PreparedCall,
             )
             del dummy_out_ag, dummy_out_rs
         except Exception as exc:
@@ -197,8 +184,6 @@ class B12XTwoShotHandle:
                     self.q_buf[:sample_rows],
                     self.s_buf[:sample_rows],
                     self.out_ag_tmp[: sample_rows * 4],
-                    prepare_default,
-                    PreparedCall,
                 )
                 self.p_rs4 = self._plan_and_prepare(
                     pcie,
@@ -208,8 +193,6 @@ class B12XTwoShotHandle:
                     self.q_buf[: sample_rows * 4],
                     self.s_buf[: sample_rows * 4],
                     self.mid_rs[:sample_rows],
-                    prepare_default,
-                    PreparedCall,
                 )
                 self.p_ag2 = self._plan_and_prepare(
                     pcie,
@@ -219,8 +202,6 @@ class B12XTwoShotHandle:
                     self.q_buf[:sample_rows],
                     self.s_buf[:sample_rows],
                     self.mid_ag[: sample_rows * 2],
-                    prepare_default,
-                    PreparedCall,
                 )
                 self.p_rs2 = self._plan_and_prepare(
                     pcie,
@@ -230,8 +211,6 @@ class B12XTwoShotHandle:
                     self.q_pair[: sample_rows * 2],
                     self.s_pair[: sample_rows * 2],
                     self.mid_rs[:sample_rows],
-                    prepare_default,
-                    PreparedCall,
                 )
             except Exception as exc:
                 local_err = exc
@@ -282,9 +261,9 @@ class B12XTwoShotHandle:
         payload: torch.Tensor,
         scale: torch.Tensor,
         out: torch.Tensor,
-        prepare_default,
-        prepared_call_cls,
     ):
+        from b12x.preparation import PreparedCall, prepare_default
+
         plan = pcie.plan(
             pcie.query_from_runtime(
                 runtime,
@@ -302,7 +281,7 @@ class B12XTwoShotHandle:
         prepare_default(
             plan.request(
                 name=name,
-                prepare_call=lambda _: prepared_call_cls(run=lambda: None),
+                prepare_call=lambda _: PreparedCall(run=lambda: None),
             )
         )
         return plan

@@ -207,13 +207,14 @@ def forward_b12x_wo_projection(
     m = o.shape[0]
     if m == 0:
         return o.new_empty((0, mqa_layer.hidden_size))
-    if m <= _B12X_WO_MAX_TOKENS:
+
+    def _run(o_chunk: torch.Tensor, pos_chunk: torch.Tensor) -> torch.Tensor:
         bd = wo.bind_inv_rope(
             plan,
-            o=o,
+            o=o_chunk,
             weights=mqa_layer._b12x_wo_weights,
             cos_sin_cache=cs,
-            positions=pos,
+            positions=pos_chunk,
             heads_per_group=heads_per_group,
             nope_dim=mqa_layer.qk_nope_head_dim,
             rope_dim=mqa_layer.qk_rope_head_dim,
@@ -221,19 +222,15 @@ def forward_b12x_wo_projection(
         )
         return wo.run_inv_rope(plan=plan, binding=bd)
 
-    outs = []
-    for start in range(0, m, _B12X_WO_MAX_TOKENS):
-        end = min(start + _B12X_WO_MAX_TOKENS, m)
-        bd = wo.bind_inv_rope(
-            plan,
-            o=o[start:end].contiguous(),
-            weights=mqa_layer._b12x_wo_weights,
-            cos_sin_cache=cs,
-            positions=pos[start:end].contiguous(),
-            heads_per_group=heads_per_group,
-            nope_dim=mqa_layer.qk_nope_head_dim,
-            rope_dim=mqa_layer.qk_rope_head_dim,
-            scratch=scratch,
-        )
-        outs.append(wo.run_inv_rope(plan=plan, binding=bd).clone())
-    return torch.cat(outs, dim=0)
+    if m <= _B12X_WO_MAX_TOKENS:
+        return _run(o, pos)
+    return torch.cat(
+        [
+            _run(
+                o[start : start + _B12X_WO_MAX_TOKENS].contiguous(),
+                pos[start : start + _B12X_WO_MAX_TOKENS].contiguous(),
+            ).clone()
+            for start in range(0, m, _B12X_WO_MAX_TOKENS)
+        ],
+        dim=0,
+    )

@@ -238,12 +238,11 @@ class HummingRunnerCore(MoeRunnerCore):
 
         # On SM120, scale global token-expert pairs to local EP experts so
         # Humming selects the right M-tile and avoids EP-size over-padding.
-        global_num_experts = getattr(self, "global_num_experts", self.num_experts)
-        if get_platform().is_sm120 and global_num_experts > self.num_experts:
+        if get_platform().is_sm120 and self.global_num_experts > self.num_experts:
             return max(
                 1,
-                (topk_ids.nelement() * self.num_experts + global_num_experts - 1)
-                // global_num_experts,
+                (topk_ids.nelement() * self.num_experts + self.global_num_experts - 1)
+                // self.global_num_experts,
             )
         return topk_ids.nelement()
 

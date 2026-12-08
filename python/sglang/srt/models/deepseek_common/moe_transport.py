@@ -200,12 +200,12 @@ class MoeRowTransport(ComputeTransport):
                 get_global_dp_buffer(get_parallel().tp_group),
                 hidden_states,
             )
-            _se_stream = None
             if do_shared_local and local_hidden_states.shape[0] > 0:
-                # Restrict side-stream overlap to attn_tp_size == 1 equal-chunk
-                # gather where dp_gather_replicate never mutates local_hidden_states
-                # in place (attn_tp > 1 zeros/reduce-scatters local inputs).
-                if get_parallel().attn_tp_size == 1 and _use_reduce_scatter:
+                # Restrict side-stream overlap to attn_tp_size == 1 non-HIP
+                # gather where dp_gather_replicate never mutates
+                # local_hidden_states in place (attn_tp > 1 zeros/reduce-scatters
+                # local inputs; HIP masks DP pad rows in place).
+                if get_parallel().attn_tp_size == 1 and not _is_hip:
                     _se_stream = get_shared_expert_stream(local_hidden_states.device)
                 if _se_stream is not None:
                     cur_stream = torch.cuda.current_stream(local_hidden_states.device)
@@ -250,7 +250,7 @@ class MoeRowTransport(ComputeTransport):
         self._use_reduce_scatter = _use_reduce_scatter
         self.mlp_reduce_scatter = mlp_reduce_scatter
         self._shared_local = _shared_local
-        self._se_stream = _se_stream if _use_tp_moe_gather else None
+        self._se_stream = _se_stream
         self.do_shared_local = do_shared_local
         self._a2a_scatter_chunks = _a2a_scatter_chunks
         self.gathered_rows = gathered_rows
