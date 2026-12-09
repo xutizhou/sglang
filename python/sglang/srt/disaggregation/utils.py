@@ -609,6 +609,24 @@ def poll_and_all_reduce_with_staging(
 #########################
 
 
+def compute_prefill_metadata_buffer_size(max_running_requests: int) -> int:
+    """Compute the prefill-side MetadataBuffers slot count.
+
+    Uses ``max_running_requests * 2`` for headroom with a configurable floor
+    (``SGLANG_DISAGG_PREFILL_MIN_METADATA_BUFFERS``, default 1024) so
+    waiting-queue policies such as ``shortest-prefill-first`` are not
+    bottlenecked behind the FCFS bootstrap queue when concurrency exceeds
+    ``max_running_requests * 2``.
+    """
+    min_buffers = envs.SGLANG_DISAGG_PREFILL_MIN_METADATA_BUFFERS.get()
+    if min_buffers < 0:
+        raise ValueError(
+            f"{envs.SGLANG_DISAGG_PREFILL_MIN_METADATA_BUFFERS.name} must be "
+            f"non-negative (got {min_buffers})"
+        )
+    return max(max_running_requests * 2, min_buffers)
+
+
 class ReqToMetadataIdxAllocator:
     """A memory pool that maps a request to its first output token location."""
 
