@@ -858,6 +858,10 @@ class Envs:
     SGLANG_DISAGGREGATION_NIXL_BACKEND = EnvStr("UCX")
     SGLANG_DISAGGREGATION_NIXL_BACKEND_PARAMS = EnvStr("{}")
     SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX = EnvBool(True)
+    # Minimum CPU metadata buffer slots on a PD prefill server so waiting-queue
+    # policies (e.g. shortest-prefill-first with small max_running_requests) are
+    # not starved behind the FCFS bootstrap queue. Set to 0 for legacy *2 sizing.
+    SGLANG_DISAGG_PREFILL_MIN_METADATA_BUFFERS = EnvInt(1024)
     SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS = EnvInt(16384)
     SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER = EnvBool(False)
     SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK = EnvBool(False)

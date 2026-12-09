@@ -112,6 +112,7 @@ from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
     ReqToMetadataIdxAllocator,
     TransferBackend,
+    compute_prefill_metadata_buffer_size,
     decode_offloads_kvcache,
     get_dsa_seed_metadata_dim,
     prepare_abort,
@@ -1777,8 +1778,12 @@ class Scheduler(
             )
 
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
-            # *2 for the headroom.
-            buffer_size = self.max_running_requests * 2
+            # *2 for the headroom; floor at SGLANG_DISAGG_PREFILL_MIN_METADATA_BUFFERS
+            # (default 1024) so waiting-queue policies like shortest-prefill-first
+            # are not blocked behind the FCFS bootstrap queue.
+            buffer_size = compute_prefill_metadata_buffer_size(
+                self.max_running_requests
+            )
             self.req_to_metadata_buffer_idx_allocator = ReqToMetadataIdxAllocator(
                 buffer_size
             )
