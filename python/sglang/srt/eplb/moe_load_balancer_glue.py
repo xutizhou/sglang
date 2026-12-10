@@ -19,7 +19,19 @@ from sglang.srt.model_executor.forward_context import (
     has_forward_context,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_context, get_exec
+from sglang.srt.runtime_context import get_context, get_exec, get_parallel
+
+_STANDARD_TOPK_OUTPUT_CLS = None
+
+
+def _get_standard_topk_output_cls():
+    global _STANDARD_TOPK_OUTPUT_CLS
+    if _STANDARD_TOPK_OUTPUT_CLS is None:
+        from sglang.srt.layers.moe.topk import StandardTopKOutput
+
+        _STANDARD_TOPK_OUTPUT_CLS = StandardTopKOutput
+    return _STANDARD_TOPK_OUTPUT_CLS
+
 
 _FORWARD_MODE_TO_STAGE = {
     ForwardMode.EXTEND: "prefill",
@@ -32,6 +44,45 @@ _FORWARD_MODE_TO_STAGE = {
 }
 
 
+def route_topk_ids_inplace_fast(
+    *,
+    layer_id: int,
+    routed_ids: torch.Tensor,
+    num_tokens: int,
+    num_token_non_padded: Optional[torch.Tensor],
+    padded_rows_masked: bool,
+) -> Optional[torch.Tensor]:
+    """Zero-allocation in-place fast path for ``auto -> local_waterfill``.
+
+    Returns the remapped ``routed_ids`` tensor when handled (with padded rows
+    preserved or masked directly inside the CUDA kernel), or ``None`` to fall
+    back to the generic ``route_topk_with_mlb`` pipeline.
+    """
+    context = get_context()
+    if context.resources.mlb_placement_refresh is not None or num_tokens <= 0:
+        return None
+    wf_router = mega_gate_inplace_waterfill_router()
+    if wf_router is None:
+        return None
+    topk_ids = routed_ids if routed_ids.is_contiguous() else routed_ids.contiguous()
+    use_wf = (
+        wf_router.passes > 0
+        and num_tokens >= wf_router.min_tokens
+        and wf_router.has_replicated_layer(layer_id)
+    )
+    ep_rank = get_parallel().moe_ep_rank
+    wf_router.route_inplace(
+        layer_id,
+        topk_ids,
+        rank_seed=ep_rank * 2654435761,
+        passes=wf_router.passes if use_wf else 0,
+        my_rank=ep_rank,
+        num_token_non_padded=None if padded_rows_masked else num_token_non_padded,
+    )
+    context.resources.expert_distribution_recorder.on_select_experts(topk_ids=topk_ids)
+    return topk_ids
+
+
 def route_topk_with_mlb(
     *,
     moe_load_balancer,
@@ -40,6 +91,7 @@ def route_topk_with_mlb(
     num_tokens: int,
     num_token_non_padded: Optional[torch.Tensor],
     routed_scaling_factor: float,
+    padded_rows_masked: bool = False,
 ):
     """Run the configured L2 pipeline and materialize SGLang TopK output.
 
@@ -49,19 +101,54 @@ def route_topk_with_mlb(
     experts capture keeps the logical ids and runs in TopK before this call.
     """
 
-    from evenmoe.adapters.sglang import (
-        to_routing_request,
-        to_sglang_routing_output,
-    )
-
-    from sglang.srt.layers.moe.topk import StandardTopKOutput
-
     context = get_context()
     refresh = context.resources.mlb_placement_refresh
     if refresh is not None:
         # Per-layer refresh re-plans this layer from the current batch and
         # commits it before routing reads the placement.
         refresh(layer_id, topk_output.topk_ids)
+
+    # Zero-copy, zero-wrapper fast path for auto -> local_waterfill:
+    # runs waterfill on heavy prefill batches (>= min_tokens) and 1-kernel
+    # in-place uniform/affinity replica remap (passes=0) on small / decode batches.
+    if refresh is None and num_tokens > 0:
+        wf_router = mega_gate_inplace_waterfill_router()
+        if wf_router is not None:
+            topk_ids = topk_output.topk_ids
+            if not topk_ids.is_contiguous():
+                topk_ids = topk_ids.contiguous()
+            use_wf = (
+                wf_router.passes > 0
+                and num_tokens >= wf_router.min_tokens
+                and wf_router.has_replicated_layer(layer_id)
+            )
+            ep_rank = get_parallel().moe_ep_rank
+            wf_router.route_inplace(
+                layer_id,
+                topk_ids,
+                rank_seed=ep_rank * 2654435761,
+                passes=wf_router.passes if use_wf else 0,
+                my_rank=ep_rank,
+                num_token_non_padded=None
+                if padded_rows_masked
+                else num_token_non_padded,
+            )
+            context.resources.expert_distribution_recorder.on_select_experts(
+                topk_ids=topk_ids
+            )
+            return _get_standard_topk_output_cls()(
+                topk_weights=topk_output.topk_weights,
+                topk_ids=topk_ids,
+                router_logits=topk_output.router_logits,
+            )
+
+    from evenmoe.adapters.sglang import (
+        to_routing_request,
+        to_sglang_routing_output,
+    )
+
+    StandardTopKOutput = _get_standard_topk_output_cls()
+
     request = to_routing_request(
         context=context,
         layer_id=layer_id,
@@ -103,6 +190,81 @@ def get_configured_moe_load_balancer_pipeline():
     return get_moe_load_balancer_pipeline(get_exec().moe.moe_load_balancer_algorithm)
 
 
+def native_ep_dispatch_algorithm_for_auto() -> Optional[str]:
+    """Return SGLang's native ``ep_dispatch_algorithm`` when ``auto`` resolves
+    L2 to plain ``static`` or ``dynamic`` (or ``local_waterfill`` on MegaGate).
+
+    Delegating plain ``static``/``dynamic`` L2 mapping to SGLang's native path
+    preserves fused kernels such as ``bf16_mega_gate`` and avoids per-layer
+    Python post-TopK overhead, while keeping EvenMoE active for L1 placement.
+    For ``local_waterfill`` under MegaMoE + MegaGate, we also keep MegaGate
+    active and invoke the in-place CUDA waterfill hook inside ``run_mega_gate``.
+    """
+    if get_exec().moe.moe_load_balancer_algorithm != "auto":
+        return None
+    moe_load_balancer = get_context().resources.moe_load_balancer
+    if moe_load_balancer is None:
+        return None
+    resolved = getattr(moe_load_balancer, "routing_pipeline", None)
+    if (
+        resolved is None
+        or resolved.input_transform is not None
+        or uses_coupled_placement(resolved)
+        or refreshes_placement_per_layer(resolved)
+    ):
+        return None
+    if resolved.policies == ("static",):
+        return "static"
+    if resolved.policies == ("dynamic",):
+        return "dynamic"
+    if resolved.policies == ("local_waterfill",):
+        from sglang.srt.environ import envs
+
+        if (
+            get_exec().moe.moe_a2a_backend == "megamoe"
+            and envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.get()
+        ):
+            return "dynamic"
+    return None
+
+
+def mega_gate_inplace_waterfill_router():
+    """Return the prepared EvenMoE ``LocalWaterfillL2Router`` for MegaGate, or None."""
+    if get_exec().moe.moe_load_balancer_algorithm != "auto":
+        return None
+    ctx = get_context()
+    moe_load_balancer = ctx.resources.moe_load_balancer
+    if moe_load_balancer is None:
+        return None
+    resolved = getattr(moe_load_balancer, "routing_pipeline", None)
+    if resolved is None or resolved.policies != ("local_waterfill",):
+        return None
+    router = getattr(moe_load_balancer, "_routing_policies", {}).get("local_waterfill")
+    if router is None:
+        return None
+    metadata = ctx.resources.expert_location_metadata
+    if (
+        metadata is not None
+        and getattr(metadata, "_local_waterfill_router", None) is not router
+    ):
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return None
+        dev = metadata.physical_to_logical_map.device
+        cpu_map = metadata.physical_to_logical_map_cpu
+        ep_rank = get_parallel().moe_ep_rank
+        for layer_id in range(metadata.num_layers):
+            router.prepare_layer_map(
+                layer_id,
+                cpu_map[layer_id],
+                num_logical=metadata.num_logical_experts,
+                num_ranks=metadata.ep_size,
+                device=dev,
+                my_rank=ep_rank,
+            )
+        metadata._local_waterfill_router = router
+    return router
+
+
 def resolve_moe_load_balancer():
     """The MoELoadBalancer a target (Hash)TopK under construction routes through.
 
@@ -120,6 +282,8 @@ def resolve_moe_load_balancer():
             "MoELoadBalancer is published; ModelRunner must create it before "
             "building the model."
         )
+    if native_ep_dispatch_algorithm_for_auto() is not None:
+        return None
     return moe_load_balancer
 
 
@@ -162,10 +326,10 @@ def refreshes_placement_per_layer(pipeline_or_balancer) -> bool:
     """Whether ``--enable-eplb`` re-plans placement one layer at a time inside
     the forward (``eplb.layer_refresh``) instead of the periodic whole-model
     rebalance (``EPLBManager``).
-
-    A different question from coupling, though today the same pipelines answer
-    yes: only UltraEP refreshes per layer, and EvenMoE does not declare it apart.
     """
+    refresh_mode = getattr(pipeline_or_balancer, "placement_refresh_mode", None)
+    if callable(refresh_mode):
+        return refresh_mode() == "per_layer"
     return uses_coupled_placement(pipeline_or_balancer)
 
 

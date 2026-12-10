@@ -989,9 +989,10 @@ class ExecMoe(msgspec.Struct):
     moe_load_balancer_algorithm: A[
         Optional[str],
         Arg(
-            help="EvenMoE expert routing pipeline for redundant experts (static, "
-            "lplb, waterfill, ultraep, or a composition such as lplb+waterfill). "
-            "Requires the evenmoe package.",
+            help="EvenMoE load-balancing policy (auto for unified L1+L2 "
+            "selection, or explicit L2 routing such as static, dynamic, lplb, "
+            "metro, waterfill, ultraep, or a composition such as "
+            "lplb+waterfill). Requires the evenmoe package.",
             resolvable=True,
         ),
     ] = None

@@ -32,9 +32,16 @@ def vision_topk(
     if expert_location_dispatch_info is None:
         expert_location_dispatch_info = dispatch_info
     config = moe.topk.topk_config
-    logits, correction_bias = transform_select_experts_inputs(
-        logits, moe.gate.e_score_correction_bias, expert_location_dispatch_info
-    )
+    moe_load_balancer = moe.topk.moe_load_balancer
+    if moe_load_balancer is not None:
+        logits, correction_bias = moe_load_balancer.transform_topk_inputs(
+            logits, moe.gate.e_score_correction_bias
+        )
+        expert_location_dispatch_info = None
+    else:
+        logits, correction_bias = transform_select_experts_inputs(
+            logits, moe.gate.e_score_correction_bias, expert_location_dispatch_info
+        )
     correction_bias_vl = moe.gate.e_score_correction_bias_vl
     if (
         expert_location_dispatch_info is not None
@@ -52,6 +59,7 @@ def vision_topk(
         if (
             num_shared_topk_slots == 0
             and expert_location_dispatch_info is None
+            and moe_load_balancer is None
             and not use_mega_moe
             and not routing_simulation_enabled()
             and config.runner_backend is not None
@@ -151,6 +159,7 @@ def _finish_vision_topk(
             layer_id=moe.layer_id,
         )
         padded_rows_masked = False
+    moe_load_balancer = moe.topk.moe_load_balancer
     indices, weights, recorder_ids = _post_process_topk_ids(
         indices,
         weights,
@@ -160,8 +169,9 @@ def _finish_vision_topk(
         num_token_non_padded=num_token_non_padded,
         expert_location_dispatch_info=expert_location_dispatch_info,
         padded_rows_masked=padded_rows_masked,
+        moe_load_balancer=moe_load_balancer,
     )
-    if recorder_ids is not None:
+    if recorder_ids is not None and moe_load_balancer is None:
         get_global_expert_distribution_recorder().on_select_experts(
             topk_ids=recorder_ids
         )

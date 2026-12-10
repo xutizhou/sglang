@@ -54,7 +54,8 @@ def commit_initial_moe_placement(*, model, moe_load_balancer) -> None:
     layer_ids = [
         module.layer_id
         for module in model.modules()
-        if isinstance(module, (TopK, HashTopK)) and module.moe_load_balancer is not None
+        if isinstance(module, (TopK, HashTopK))
+        and (module.moe_load_balancer is not None or not module.is_draft)
     ]
     if not layer_ids:
         return

@@ -510,6 +510,20 @@ def handle_a2a_moe(server_args: Any):
         logger.info(
             f"EvenMoE shared-expert routing uses moe_a2a_backend='{a2a_backend}'."
         )
+    elif (
+        pipeline is not None
+        and pipeline.capabilities.prefers_shared_expert_routing
+        and a2a_backend in ("deepep", "megamoe")
+        and not resolved_view(server_args).disable_shared_experts_fusion
+        and not (cfg.enable_two_batch_overlap or cfg.enable_single_batch_overlap)
+    ):
+        declare_resolution(
+            server_args, "_handle_a2a_moe", enforce_shared_experts_fusion=True
+        )
+        logger.info(
+            f"EvenMoE auto enables shared-expert fusion on moe_a2a_backend='{a2a_backend}' "
+            "when the model provides a fusable shared expert."
+        )
 
     if a2a_backend != "flashinfer_nvlink_one_sided" and (
         cfg.flashinfer_a2a_dispatch_type not in (None, "auto")

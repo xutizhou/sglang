@@ -201,8 +201,22 @@ def run_mega_gate(
     routed_scaling_factor = float(moe.routed_scaling_factor)
     fused_in_topk = moe.routed_scaling_factor_fused_in_topk
     in_buffer = buf is not None and not _captures_routed_experts(moe)
+    wf_router = None
+    if in_buffer and dispatch_info is not None and not routing_simulation_enabled():
+        from sglang.srt.eplb.moe_load_balancer_glue import (
+            mega_gate_inplace_waterfill_router,
+        )
+
+        cand_wf = mega_gate_inplace_waterfill_router()
+        if (
+            cand_wf is not None
+            and num_tokens >= cand_wf.min_tokens
+            and cand_wf.has_replicated_layer(moe.layer_id)
+        ):
+            wf_router = cand_wf
+
     to_physical_map = logical_count = None
-    if in_buffer and dispatch_info is not None:
+    if in_buffer and dispatch_info is not None and wf_router is None:
         # NOTE(kpham-sgl): MegaMoE reads physical expert slots from this buffer, so
         # under EPLB the gate must map logical ids in-kernel to stay on this path.
         to_physical_map, logical_count = _physical_dispatch_maps(dispatch_info)
@@ -227,6 +241,12 @@ def run_mega_gate(
             else None
         ),
     )
+    if wf_router is not None:
+        wf_router.route_inplace(
+            moe.layer_id,
+            buf.topk_idx[:num_tokens],
+            rank_seed=get_parallel().moe_ep_rank * 2654435761,
+        )
     if not moe.is_hash and routing_simulation_enabled():
         top_k = ids.shape[1]
         apply_routing_simulation(

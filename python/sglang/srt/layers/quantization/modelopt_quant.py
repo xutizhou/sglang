@@ -1778,6 +1778,10 @@ class HybridFp8NvFp4Config(Fp8Config):
         self.__dict__.update(fp8_config.__dict__)
         self.nvfp4_config = nvfp4_config
 
+    def can_fuse_shared_expert(self) -> bool:
+        # Shared experts remain FP8 while routed FusedMoE layers use NVFP4.
+        return False
+
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> Optional[QuantizeMethodBase]:

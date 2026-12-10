@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import time
 from abc import ABC
 from collections import deque
@@ -200,6 +201,9 @@ class ExpertDistributionRecorder(ABC):
     def dump_record(self, output_mode: _OutputMode = "file"):
         self._on_not_implemented()
 
+    def reset_records(self):
+        pass
+
     @property
     def recording(self):
         return False
@@ -225,6 +229,22 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
         self._recording = False
         self._disable_all = False
         self._record_current_pass = False
+        env_stride = os.environ.get("SGLANG_EPLB_RECORDER_STRIDE")
+        if env_stride is not None:
+            self._sample_stride = max(1, int(env_stride))
+        else:
+            moe_cfg = get_exec().moe
+            if (
+                moe_cfg.enable_eplb
+                and moe_cfg.moe_a2a_backend == "megamoe"
+                and not reports_expert_balancedness()
+            ):
+                self._sample_stride = min(
+                    16, max(1, moe_cfg.eplb_rebalance_num_iterations // 32)
+                )
+            else:
+                self._sample_stride = 1
+        self._sample_counter = 0
         self._current_forward_pass_id = Withable()
         self._current_layer_idx = Withable()
         self._current_debug_name = Withable()
@@ -276,7 +296,11 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
         if not self._recording:
             self._record_current_pass = False
             return
-        self._record_current_pass = should_record_forward_pass(forward_batch)
+        should_rec = should_record_forward_pass(forward_batch)
+        if should_rec and self._sample_stride > 1:
+            self._sample_counter += 1
+            should_rec = (self._sample_counter % self._sample_stride) == 0
+        self._record_current_pass = should_rec
         if not self._record_current_pass:
             return
         for gatherer_key, gatherer in self._single_pass_gatherers.items():
@@ -344,9 +368,15 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
             return False
         if megamoe_prefill_only_recorder_enabled() and not self._record_current_pass:
             return False
-        return (
-            self._recording or torch.get_device_module().is_current_stream_capturing()
-        )
+        if torch.get_device_module().is_current_stream_capturing():
+            return True
+        if self._sample_stride > 1 and not self._record_current_pass:
+            return False
+        return self._recording
+
+    def reset_records(self):
+        """Clear accumulated physical-slot records (e.g. after a placement commit)."""
+        self._reset()
 
     def _on_hook(self, hook_name: str, **kwargs):
         if not self._hook_enabled():
@@ -1097,7 +1127,12 @@ class _StatAccumulator(_UtilizationRateAccumulatorMixin):
 
         if self._first_dump:
             self._first_dump = False
-            torch.get_device_module().empty_cache()
+            # Avoid a synchronous global CUDA allocator flush when EvenMoE
+            # plans on host; only flush when legacy GPU-side EPLB runs.
+            from sglang.srt.runtime_context import get_resources
+
+            if get_resources().moe_load_balancer is None:
+                torch.get_device_module().empty_cache()
 
         coupled = _keeps_per_source_rank_statistics()
         if coupled:

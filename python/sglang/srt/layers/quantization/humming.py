@@ -551,6 +551,9 @@ class HummingConfig(QuantizationConfig):
     def get_name(cls) -> str:
         return "humming"
 
+    def can_fuse_shared_expert(self) -> bool:
+        return not self.is_fp4_experts
+
     @classmethod
     def get_supported_act_dtypes(cls) -> list[torch.dtype]:
         return [torch.bfloat16, torch.half]

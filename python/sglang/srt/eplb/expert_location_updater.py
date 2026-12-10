@@ -457,7 +457,9 @@ def update_expert_weights_single_layer(
                 [
                     P2POp(
                         op=torch.distributed.irecv,
-                        tensor=_get_tensor(temp_buffers, i, dst_expert_location),
+                        tensor=_as_p2p_tensor(
+                            _get_tensor(temp_buffers, i, dst_expert_location)
+                        ),
                         peer=src_rank,
                         group=group,
                     )
@@ -506,7 +508,9 @@ def update_expert_weights_single_layer(
                 [
                     P2POp(
                         op=torch.distributed.isend,
-                        tensor=_get_tensor(send_weights, i, src_expert_location),
+                        tensor=_as_p2p_tensor(
+                            _get_tensor(send_weights, i, src_expert_location)
+                        ),
                         peer=dst_rank,
                         group=group,
                     )
@@ -619,6 +623,13 @@ def update_expert_weights_single_layer(
 
     def _get_tensor(tensors, tensor_index: int, expert_location: int) -> torch.Tensor:
         return tensors[tensor_index][_get_local_expert_location(expert_location)]
+
+    def _as_p2p_tensor(tensor: torch.Tensor) -> torch.Tensor:
+        # NCCL P2P rejects 1-byte dtypes such as float8_e8m0fnu (MXFP4/FP8 block
+        # scales); view them as uint8 for zero-copy raw-byte transfer.
+        if tensor.element_size() == 1 and tensor.dtype not in (torch.uint8, torch.int8):
+            return tensor.view(torch.uint8)
+        return tensor
 
     def _get_local_expert_location(expert_location: int) -> int:
         assert (

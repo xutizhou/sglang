@@ -2592,6 +2592,7 @@ def _post_process_topk_ids(
     _fold_pad_into_append = False
     recorder_was_fused = False
     _fold_pad_weights_into_append = False
+    _mlb_masked_padded = False
     # Physical routed-expert count; only shared slots, laid out after these ids, need it.
     if not num_shared_topk_slots:
         num_physical_routed_experts = None
@@ -2607,7 +2608,10 @@ def _post_process_topk_ids(
     else:
         num_physical_routed_experts = router_logits.shape[1]
     if moe_load_balancer is not None:
-        from sglang.srt.eplb.moe_load_balancer_glue import route_topk_with_mlb
+        from sglang.srt.eplb.moe_load_balancer_glue import (
+            route_topk_ids_inplace_fast,
+            route_topk_with_mlb,
+        )
 
         # Gate kernels may have appended shared columns, but these IDs have not
         # yet been remapped to physical replicas or the per-rank shared layout.
@@ -2625,32 +2629,52 @@ def _post_process_topk_ids(
         # counting kernels consume packed routed IDs.
         routed_ids = routed_ids.contiguous()
         routed_weights = routed_weights.contiguous()
-        _mask_topk_ids_padded_region(routed_ids, num_token_non_padded)
-        output = route_topk_with_mlb(
-            moe_load_balancer=moe_load_balancer,
-            layer_id=layer_id,
-            topk_output=StandardTopKOutput(routed_weights, routed_ids, router_logits),
-            num_tokens=routed_ids.shape[0],
-            num_token_non_padded=num_token_non_padded,
-            routed_scaling_factor=(
-                1.0
-                if is_routed_scaling_factor_fused_in_topk(topk_config)
-                else topk_config.routed_scaling_factor or 1.0
-            ),
-        )
-        if router_wrote_shared_cols:
-            shared_ids = topk_ids[:, -num_shared_topk_slots:]
-            if not use_per_rank_shared_slots:
-                # Global shared slots follow all physical routed replicas.
-                shared_ids = shared_ids + (
-                    num_physical_routed_experts - router_logits.shape[1]
-                )
-            topk_ids = torch.cat([output.topk_ids, shared_ids], dim=-1)
-            topk_weights = torch.cat(
-                [output.topk_weights, topk_weights[:, -num_shared_topk_slots:]], dim=-1
+        fast_routed_ids = (
+            route_topk_ids_inplace_fast(
+                layer_id=layer_id,
+                routed_ids=routed_ids,
+                num_tokens=routed_ids.shape[0],
+                num_token_non_padded=num_token_non_padded,
+                padded_rows_masked=padded_rows_masked,
             )
+            if not router_wrote_shared_cols
+            else None
+        )
+        if fast_routed_ids is not None:
+            topk_ids, topk_weights = fast_routed_ids, routed_weights
+            _mlb_masked_padded = True
         else:
-            topk_ids, topk_weights = output.topk_ids, output.topk_weights
+            if not padded_rows_masked:
+                _mask_topk_ids_padded_region(routed_ids, num_token_non_padded)
+            output = route_topk_with_mlb(
+                moe_load_balancer=moe_load_balancer,
+                layer_id=layer_id,
+                topk_output=StandardTopKOutput(
+                    routed_weights, routed_ids, router_logits
+                ),
+                num_tokens=routed_ids.shape[0],
+                num_token_non_padded=num_token_non_padded,
+                routed_scaling_factor=(
+                    1.0
+                    if is_routed_scaling_factor_fused_in_topk(topk_config)
+                    else topk_config.routed_scaling_factor or 1.0
+                ),
+                padded_rows_masked=padded_rows_masked,
+            )
+            if router_wrote_shared_cols:
+                shared_ids = topk_ids[:, -num_shared_topk_slots:]
+                if not use_per_rank_shared_slots:
+                    # Global shared slots follow all physical routed replicas.
+                    shared_ids = shared_ids + (
+                        num_physical_routed_experts - router_logits.shape[1]
+                    )
+                topk_ids = torch.cat([output.topk_ids, shared_ids], dim=-1)
+                topk_weights = torch.cat(
+                    [output.topk_weights, topk_weights[:, -num_shared_topk_slots:]],
+                    dim=-1,
+                )
+            else:
+                topk_ids, topk_weights = output.topk_ids, output.topk_weights
         # The adapter has already recorded the unexpanded physical routed IDs.
         recorder_was_fused = True
     elif _is_cuda:
@@ -2840,7 +2864,12 @@ def _post_process_topk_ids(
         # supplied 1/ep_size factor the shared contribution is summed ep_size times.
         topk_weights[:, -num_shared_topk_slots:] *= fused_shared_experts_scaling_factor
 
-    if moe_load_balancer is not None:
+    if moe_load_balancer is not None and not (
+        _mlb_masked_padded
+        and not router_wrote_shared_cols
+        and not use_per_rank_shared_slots
+        and not _aiter_append
+    ):
         _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
 
     if _is_npu:

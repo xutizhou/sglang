@@ -328,6 +328,16 @@ class Fp8Config(QuantizationConfig):
     def get_name(self) -> str:
         return "mxfp8" if self.use_mxfp8 else "fp8"
 
+    def can_fuse_shared_expert(self) -> bool:
+        # Never force-quantize an FP8/BF16 shared expert down to FP4 when
+        # routed experts are stored in FP4 (unless dequantized back to FP8).
+        if self.is_fp4_experts and not self.dequant_fp4_to_fp8:
+            return False
+        return not any(
+            "shared_expert" in name and "shared_expert_gate" not in name
+            for name in self.ignored_layers
+        )
+
     @classmethod
     def get_supported_act_dtypes(cls) -> List[torch.dtype]:
         return [torch.bfloat16, torch.half]

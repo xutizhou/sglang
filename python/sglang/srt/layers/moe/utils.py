@@ -709,17 +709,27 @@ def resolve_shared_experts_config(
     )
 
     pipeline = get_configured_moe_load_balancer_pipeline()
-    routes_shared = pipeline is not None and pipeline.capabilities.routes_shared_expert
     if pipeline is not None:
-        from evenmoe.adapters.sglang import to_deployment_config
+        from evenmoe.adapters.sglang import (
+            configure_load_balancer_for_deployment,
+            to_deployment_config,
+        )
 
         from sglang.srt.runtime_context import get_context
 
-        reason = pipeline.is_applicable(
-            to_deployment_config(get_context(), routes_shared_expert=num_fused == 1)
-        )
-        if reason is not None:
-            raise ValueError(reason)
+        context = get_context()
+        mlb = getattr(context.resources, "moe_load_balancer", None)
+        if mlb is not None and getattr(mlb, "is_auto", False):
+            pipeline = configure_load_balancer_for_deployment(
+                mlb, context, routes_shared_expert=num_fused == 1
+            )
+        else:
+            reason = pipeline.is_applicable(
+                to_deployment_config(context, routes_shared_expert=num_fused == 1)
+            )
+            if reason is not None:
+                raise ValueError(reason)
+    routes_shared = pipeline is not None and pipeline.capabilities.routes_shared_expert
     return SharedExpertsConfig(
         fusion_disabled=disabled,
         num_fused_shared_experts=num_fused,

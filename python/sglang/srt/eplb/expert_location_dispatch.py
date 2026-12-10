@@ -46,7 +46,14 @@ class ExpertLocationDispatchInfo:
     def init_new(cls, layer_id: int, *, is_draft: bool = False):
         if is_draft:
             return None
-        ep_dispatch_algorithm = get_exec().moe.ep_dispatch_algorithm
+        moe_cfg = get_exec().moe
+        ep_dispatch_algorithm = moe_cfg.ep_dispatch_algorithm
+        if ep_dispatch_algorithm is None:
+            from sglang.srt.eplb.moe_load_balancer_glue import (
+                native_ep_dispatch_algorithm_for_auto,
+            )
+
+            ep_dispatch_algorithm = native_ep_dispatch_algorithm_for_auto()
         if ep_dispatch_algorithm is None:
             return None
         expert_location_metadata = get_global_expert_location_metadata()
@@ -54,9 +61,19 @@ class ExpertLocationDispatchInfo:
             "Expert dispatch requires placement metadata"
         )
 
-        return cls(
+        rank_invariant = moe_cfg.moe_a2a_backend == "none"
+        use_mega_gate = (
+            envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.get()
+            and ep_dispatch_algorithm in ("static", "dynamic")
+        )
+        cache_key = (ep_dispatch_algorithm, rank_invariant, use_mega_gate, layer_id)
+        cached = expert_location_metadata._dispatch_info_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        info = cls(
             ep_dispatch_algorithm=ep_dispatch_algorithm,
-            rank_invariant=get_exec().moe.moe_a2a_backend == "none",
+            rank_invariant=rank_invariant,
             partial_logical_to_rank_dispatch_physical_map=(
                 expert_location_metadata.logical_to_rank_dispatch_physical_map[
                     layer_id, :
@@ -79,11 +96,19 @@ class ExpertLocationDispatchInfo:
                         ep_dispatch_algorithm
                     )
                 )
-                if envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.get()
-                and ep_dispatch_algorithm in ("static", "dynamic")
+                if use_mega_gate
                 else None
             ),
         )
+        # Underlying tensors are updated in-place by ExpertLocationMetadata.update(),
+        # so caching is safe except when mega_gate_maps was built during graph capture.
+        if not (
+            use_mega_gate
+            and torch.cuda.is_available()
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            expert_location_metadata._dispatch_info_cache[cache_key] = info
+        return info
 
 
 def transform_select_experts_inputs(

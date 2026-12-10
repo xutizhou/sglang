@@ -85,6 +85,8 @@ class ExpertLocationMetadata:
     mlb_routing_metadata: dict = field(default_factory=dict)
     # dispatch algorithm -> int32 (map, replica count), built on first use by mega_gate_maps
     _mega_gate_maps: dict = field(default_factory=dict, init=False, repr=False)
+    # (algorithm, rank_invariant, use_mega_gate, layer_id) -> ExpertLocationDispatchInfo
+    _dispatch_info_cache: dict = field(default_factory=dict, init=False, repr=False)
 
     # -------------------------------- properties ------------------------------------
 
@@ -420,6 +422,18 @@ class ExpertLocationMetadata:
             else:
                 to_physical_map.copy_(self.logical_to_all_physical_map)
                 logical_count.copy_(self.logical_to_all_physical_map_num_valid)
+
+        wf_router = getattr(self, "_local_waterfill_router", None)
+        if wf_router is not None:
+            dev = self.physical_to_logical_map.device
+            for layer_id in update_layer_ids:
+                wf_router.prepare_layer_map(
+                    layer_id,
+                    self.physical_to_logical_map_cpu[layer_id],
+                    num_logical=self.num_logical_experts,
+                    num_ranks=self.ep_size,
+                    device=dev,
+                )
 
     # -------------------------------- usage ------------------------------------
 
