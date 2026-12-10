@@ -52,17 +52,22 @@ def route_topk_ids_inplace_fast(
     num_token_non_padded: Optional[torch.Tensor],
     padded_rows_masked: bool,
 ) -> Optional[torch.Tensor]:
-    """Zero-allocation in-place fast path for ``auto -> local_waterfill``.
+    """Zero-allocation in-place fast path for ``auto`` / ``local_waterfill``.
 
     Returns the remapped ``routed_ids`` tensor when handled (with padded rows
     preserved or masked directly inside the CUDA kernel), or ``None`` to fall
     back to the generic ``route_topk_with_mlb`` pipeline.
     """
     context = get_context()
-    if context.resources.mlb_placement_refresh is not None or num_tokens <= 0:
+    if context.resources.mlb_placement_refresh is not None:
         return None
     wf_router = mega_gate_inplace_waterfill_router()
     if wf_router is None:
+        return None
+    if num_tokens <= 0:
+        if wf_router.p2p_active_for_layer(layer_id):
+            wf_router.route_inplace_empty(layer_id, routed_ids.device)
+            return routed_ids
         return None
     topk_ids = routed_ids if routed_ids.is_contiguous() else routed_ids.contiguous()
     use_wf = (
@@ -229,8 +234,8 @@ def native_ep_dispatch_algorithm_for_auto() -> Optional[str]:
 
 
 def mega_gate_inplace_waterfill_router():
-    """Return the prepared EvenMoE ``LocalWaterfillL2Router`` for MegaGate, or None."""
-    if get_exec().moe.moe_load_balancer_algorithm != "auto":
+    """Return the prepared EvenMoE ``LocalWaterfillL2Router`` for fast in-place routing, or None."""
+    if get_exec().moe.moe_load_balancer_algorithm not in ("auto", "local_waterfill"):
         return None
     ctx = get_context()
     moe_load_balancer = ctx.resources.moe_load_balancer

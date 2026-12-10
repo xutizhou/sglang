@@ -441,6 +441,13 @@ def _run_mega_routed(
         topk_ids = topk_output.topk_ids
         topk_weights = topk_output.topk_weights
     else:
+        from sglang.srt.eplb.moe_load_balancer_glue import (
+            mega_gate_inplace_waterfill_router,
+        )
+
+        wf_router = mega_gate_inplace_waterfill_router()
+        if wf_router is not None and wf_router.p2p_active_for_layer(moe.layer_id):
+            wf_router.route_inplace_empty(moe.layer_id, hidden_states.device)
         topk_ids = None
         topk_weights = None
     if routing is None:

@@ -208,10 +208,12 @@ def run_mega_gate(
         )
 
         cand_wf = mega_gate_inplace_waterfill_router()
-        if (
-            cand_wf is not None
-            and num_tokens >= cand_wf.min_tokens
-            and cand_wf.has_replicated_layer(moe.layer_id)
+        if cand_wf is not None and (
+            cand_wf.p2p_active_for_layer(moe.layer_id)
+            or (
+                num_tokens >= cand_wf.min_tokens
+                and cand_wf.has_replicated_layer(moe.layer_id)
+            )
         ):
             wf_router = cand_wf
 
