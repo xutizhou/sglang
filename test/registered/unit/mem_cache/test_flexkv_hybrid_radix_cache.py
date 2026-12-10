@@ -878,3 +878,98 @@ def test_hybrid_reset_fences_connector_before_reclaiming_slots(failure):
         assert cache.has_uncommitted_restore(req)
         cache.token_to_kv_pool_allocator.free.assert_not_called()
         cache._inner_cache.reset.assert_not_called()
+
+
+def _memo_cache(device_len=4, lookup=(7, 4)):
+    node = object()
+    inner_match = MatchResult(
+        device_prefix_len=device_len,
+        last_device_node=node,
+        last_host_node=node,
+        best_match_node=node,
+    )
+    inner = MagicMock()
+    inner.is_root.return_value = False
+    inner.match_prefix.return_value = inner_match
+    connector = MagicMock()
+    connector.enable_layerwise = False
+    connector.lookup_kv.return_value = lookup
+    cache = FlexKVHybridRadixCache.__new__(FlexKVHybridRadixCache)
+    cache._inner_cache = inner
+    cache.flexkv_connector = connector
+    cache.disable = False
+    cache.page_size = 4
+    cache.device = torch.device("cpu")
+    cache._load_markers = {}
+    cache._restore_leases = {}
+    cache._aborted_restore_leases = {}
+    cache._restore_generation = 0
+    req = SimpleNamespace(
+        rid="request", cache_request_handle=CacheRequestHandle("request", 0), last_node=node
+    )
+    return cache, inner, connector, req, node
+
+
+def _params(req, n):
+    return MatchPrefixParams(key=RadixKey(array("q", range(n)), extra_key=None), req=req)
+
+
+def test_rematch_reuses_held_hit_until_key_or_device_prefix_changes():
+    cache, inner, connector, req, node = _memo_cache()
+    first = cache.match_prefix(_params(req, 12))
+    again = cache.match_prefix(_params(req, 12))
+    assert connector.lookup_kv.call_count == 1
+    connector.release_pending.assert_not_called()
+    assert again.host_hit_length == first.host_hit_length == 4
+    assert again.cache_protected_len == 4
+    assert _tracking_key(req.rid) in cache._load_markers
+
+    # A longer key (the request grew) looks up again and releases the held hit first.
+    cache.match_prefix(_params(req, 16))
+    assert connector.lookup_kv.call_count == 2
+    connector.release_pending.assert_called_once_with(_tracking_key(req.rid))
+
+    # A longer device prefix also looks up again.
+    inner.match_prefix.return_value = MatchResult(
+        device_prefix_len=8,
+        last_device_node=node, last_host_node=node, best_match_node=node,
+    )
+    cache.match_prefix(_params(req, 16))
+    assert connector.lookup_kv.call_count == 3
+
+
+def test_rematch_reuses_a_miss():
+    cache, _, connector, req, _ = _memo_cache(lookup=(-1, 0))
+    for _ in range(3):
+        result = cache.match_prefix(_params(req, 12))
+        assert result.host_hit_length == 0
+    assert connector.lookup_kv.call_count == 1
+    assert _tracking_key(req.rid) not in cache._load_markers
+
+
+def test_released_hit_is_looked_up_again():
+    cache, _, connector, req, _ = _memo_cache()
+    cache.match_prefix(_params(req, 12))
+    cache._release_load_marker(req.cache_request_handle)  # e.g. released outside match_prefix
+    result = cache.match_prefix(_params(req, 12))
+    assert connector.lookup_kv.call_count == 2
+    assert result.host_hit_length == 4
+
+
+def test_load_back_release_and_abort_forget_the_memo():
+    cache, _, connector, req, _ = _memo_cache()
+    cache.match_prefix(_params(req, 12))
+    cache.init_load_back(InitLoadBackParams(best_match_node=None, host_hit_length=0, req=req))
+    assert _tracking_key(req.rid) not in cache._memos()
+    cache.match_prefix(_params(req, 12))
+    assert connector.lookup_kv.call_count == 2
+
+    cache._inner_cache.on_release = MagicMock()
+    cache._commit_restore = MagicMock()
+    cache.on_release(req, checkpointed=False)
+    assert _tracking_key(req.rid) not in cache._memos()
+
+    cache.match_prefix(_params(req, 12))
+    cache._abandon_attempt(req.cache_request_handle)
+    assert _tracking_key(req.rid) not in cache._memos()
+    assert cache._memos() == {}

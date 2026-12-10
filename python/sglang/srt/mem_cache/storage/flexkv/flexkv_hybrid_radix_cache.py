@@ -54,6 +54,15 @@ class _LoadMarker:
 
 
 @dataclass
+class _LookupMemo:
+    """A request's last FlexKV lookup: reused while its key and device prefix stay the same."""
+
+    token_count: int
+    device_length: int
+    hit_length: int
+
+
+@dataclass
 class _StoreRequest:
     store_key: str
     sglang_req_id: str
@@ -131,6 +140,10 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
         self.token_to_kv_pool_host = FlexKVHostReleaseShim(self.flexkv_connector)
 
         self._load_markers: dict[str, _LoadMarker] = {}
+        # Priority scheduling rematches every waiting request on every pass; each FlexKV
+        # lookup is a leader query plus a cross-rank scatter. A request is looked up again
+        # only when its page-aligned key or device prefix changed, or its held hit was released.
+        self.__dict__["_lookup_memos"] = {}
         self._init_restore_state()
         self._inflight_store_nodes: dict[str, tuple[Any, DecLockRefParams]] = {}
         self._store_generation = 0
@@ -152,6 +165,7 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
         self._free_uncommitted_restores()
         self._inner_cache.reset()
         self._load_markers.clear()
+        self._memos().clear()
         with self._node_lock:
             self._inflight_store_nodes.clear()
 
@@ -169,11 +183,13 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
             raise RuntimeError(
                 f"FlexKV prefix rematch before restore commit: rid={_request_key(params.req.cache_request_handle)}"
             )
-        if params.req is not None:
-            # A rematch supersedes the previous lookup even if it misses.
-            self._release_load_marker(params.req.cache_request_handle)
         result = self._inner_cache.match_prefix(params)
-        if self.disable or params.req is None:
+        if params.req is None:
+            return result
+        handle = params.req.cache_request_handle
+        rid = _request_key(handle)
+        if self.disable:
+            self._forget_lookup(handle)
             return result
 
         key = params.key.page_aligned(self.page_size)
@@ -181,12 +197,30 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
             self.flexkv_connector, key.extra_key, key.cache_salt
         )
         if namespace_kwargs is None:
+            self._forget_lookup(handle)
             return result
         token_ids = key.raw_token_ids()
         device_length = result.device_prefix_len
         if not token_ids or device_length >= len(token_ids):
+            self._forget_lookup(handle)
             return result
 
+        # Every rank decides from the same key, device prefix and marker state, so all
+        # of them either skip the lookup or enter its scatter together.
+        memo = self._memos().get(rid)
+        if (
+            memo is not None
+            and memo.token_count == len(token_ids)
+            and memo.device_length == device_length
+        ):
+            if memo.hit_length <= 0:
+                return result
+            marker = self._load_markers.get(rid)
+            if marker is not None and marker.device_length == device_length:
+                return self._host_hit_result(result, memo.hit_length, device_length)
+
+        # A rematch supersedes the previous lookup even if it misses.
+        self._forget_lookup(handle)
         token_mask = torch.zeros(len(token_ids), dtype=torch.bool)
         token_mask[device_length:] = True
         _, hit_length = self.flexkv_connector.lookup_kv(
@@ -196,18 +230,36 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
             sglang_req_id=params.req.rid,
             **namespace_kwargs,
         )
+        self._memos()[rid] = _LookupMemo(
+            token_count=len(token_ids),
+            device_length=device_length,
+            hit_length=hit_length,
+        )
         if hit_length <= 0:
             return result
 
-        self._load_markers[_request_key(params.req.cache_request_handle)] = _LoadMarker(
-            device_length=device_length,
-        )
+        self._load_markers[rid] = _LoadMarker(device_length=device_length)
+        return self._host_hit_result(result, hit_length, device_length)
+
+    @staticmethod
+    def _host_hit_result(
+        result: MatchResult, hit_length: int, device_length: int
+    ) -> MatchResult:
         return result._replace(
             last_host_node=result.last_device_node,
             best_match_node=result.last_device_node,
             host_hit_length=hit_length,
             cache_protected_len=device_length,
         )
+
+    def _memos(self) -> dict[str, _LookupMemo]:
+        # Created on first use: __getattr__ forwards unknown names to the inner cache.
+        return self.__dict__.setdefault("_lookup_memos", {})
+
+    def _forget_lookup(self, handle: CacheRequestHandle) -> None:
+        """Release the held lookup and its memo (rematch, load-back, completion, abort)."""
+        self._memos().pop(_request_key(handle), None)
+        self._release_load_marker(handle)
 
     def init_load_back(self, params: InitLoadBackParams) -> tuple[int, Any]:
         req = params.req
@@ -216,6 +268,7 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
                 f"FlexKV load-back before restore commit: rid={_request_key(req.cache_request_handle)}"
             )
 
+        self._memos().pop(_request_key(req.cache_request_handle), None)
         marker = self._load_markers.pop(_request_key(req.cache_request_handle), None)
         if marker is None or params.host_hit_length <= 0:
             self.flexkv_connector.release_pending(
@@ -426,7 +479,7 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
                 self._store_grid_point(req, token_ids, prev_protected_len, grid_tokens)
             return
         if finished:
-            self._release_load_marker(req.cache_request_handle)
+            self._forget_lookup(req.cache_request_handle)
         self._store_prefix(req, token_ids)
 
     def on_release(self, req: Req, *, checkpointed: bool) -> None:
@@ -434,7 +487,7 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
         # did not insert, so the lease only has to be forgotten here.
         self._inner_cache.on_release(req, checkpointed=checkpointed)
         self._commit_restore(req)
-        self._release_load_marker(req.cache_request_handle)
+        self._forget_lookup(req.cache_request_handle)
 
     def _store_grid_point(
         self,
@@ -577,6 +630,7 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
         self._inner_cache._abandon_attempt(handle)
         rid = _request_key(handle)
         self._load_markers.pop(rid, None)
+        self._memos().pop(rid, None)
         self.flexkv_connector.release_pending(rid)
         self.flexkv_connector.cancel_prefetch(rid)
         # Queue-limit/timeout aborts can finish without a checkpoint/release.
