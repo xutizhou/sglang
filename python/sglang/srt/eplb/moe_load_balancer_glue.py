@@ -75,11 +75,12 @@ def route_topk_ids_inplace_fast(
         and num_tokens >= wf_router.min_tokens
         and wf_router.has_replicated_layer(layer_id)
     )
-    ep_rank = get_parallel().moe_ep_rank
+    rank_invariant = get_exec().moe.moe_a2a_backend == "none"
+    ep_rank = -1 if rank_invariant else get_parallel().moe_ep_rank
     wf_router.route_inplace(
         layer_id,
         topk_ids,
-        rank_seed=ep_rank * 2654435761,
+        rank_seed=0 if rank_invariant else ep_rank * 2654435761,
         passes=wf_router.passes if use_wf else 0,
         my_rank=ep_rank,
         num_token_non_padded=None if padded_rows_masked else num_token_non_padded,
@@ -127,11 +128,12 @@ def route_topk_with_mlb(
                 and num_tokens >= wf_router.min_tokens
                 and wf_router.has_replicated_layer(layer_id)
             )
-            ep_rank = get_parallel().moe_ep_rank
+            rank_invariant = get_exec().moe.moe_a2a_backend == "none"
+            ep_rank = -1 if rank_invariant else get_parallel().moe_ep_rank
             wf_router.route_inplace(
                 layer_id,
                 topk_ids,
-                rank_seed=ep_rank * 2654435761,
+                rank_seed=0 if rank_invariant else ep_rank * 2654435761,
                 passes=wf_router.passes if use_wf else 0,
                 my_rank=ep_rank,
                 num_token_non_padded=None
@@ -219,7 +221,7 @@ def native_ep_dispatch_algorithm_for_auto() -> Optional[str]:
     ):
         return None
     if resolved.policies == ("static",):
-        return "static"
+        return "dynamic" if get_exec().moe.moe_a2a_backend == "none" else "static"
     if resolved.policies == ("dynamic",):
         return "dynamic"
     if resolved.policies == ("local_waterfill",):
@@ -256,7 +258,8 @@ def mega_gate_inplace_waterfill_router():
             return None
         dev = metadata.physical_to_logical_map.device
         cpu_map = metadata.physical_to_logical_map_cpu
-        ep_rank = get_parallel().moe_ep_rank
+        rank_invariant = get_exec().moe.moe_a2a_backend == "none"
+        ep_rank = -1 if rank_invariant else get_parallel().moe_ep_rank
         for layer_id in range(metadata.num_layers):
             router.prepare_layer_map(
                 layer_id,

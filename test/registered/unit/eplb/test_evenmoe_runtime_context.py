@@ -734,6 +734,88 @@ class TestEvenMoERuntimeContext(unittest.TestCase):
             )
         committed.assert_not_called()
 
+    def test_rank_invariant_waterfill_glue_for_a2a_none(self):
+        import torch
+
+        from sglang.srt.eplb.moe_load_balancer_glue import (
+            mega_gate_inplace_waterfill_router,
+            native_ep_dispatch_algorithm_for_auto,
+            route_topk_ids_inplace_fast,
+        )
+
+        context = get_context()
+        wf_router = Mock()
+        wf_router.passes = 2
+        wf_router.min_tokens = 1
+        wf_router.has_replicated_layer.return_value = True
+        mlb = SimpleNamespace(
+            routing_pipeline=SimpleNamespace(
+                policies=("local_waterfill",),
+                input_transform=None,
+                placement_policy=None,
+            ),
+            _routing_policies={"local_waterfill": wf_router},
+        )
+        metadata = SimpleNamespace(
+            num_layers=1,
+            num_logical_experts=4,
+            ep_size=8,
+            physical_to_logical_map=torch.tensor([[0, 1, 2, 3, 0, 1, 2, 3]]),
+            physical_to_logical_map_cpu=torch.tensor([[0, 1, 2, 3, 0, 1, 2, 3]]),
+            _local_waterfill_router=None,
+        )
+        recorder = Mock()
+        with (
+            context.override_server_args(
+                moe_load_balancer_algorithm="auto",
+                moe_a2a_backend="none",
+                tp_size=8,
+                ep_size=8,
+            ),
+            context.parallel.override(moe_ep_rank=5),
+            context.resources.override(
+                moe_load_balancer=mlb,
+                expert_location_metadata=metadata,
+                mlb_placement_refresh=None,
+                expert_distribution_recorder=recorder,
+            ),
+        ):
+            self.assertIs(mega_gate_inplace_waterfill_router(), wf_router)
+            wf_router.prepare_layer_map.assert_called_once()
+            self.assertEqual(
+                wf_router.prepare_layer_map.call_args.kwargs["my_rank"], -1
+            )
+
+            topk_ids = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
+            out = route_topk_ids_inplace_fast(
+                layer_id=0,
+                routed_ids=topk_ids,
+                num_tokens=2,
+                num_token_non_padded=None,
+                padded_rows_masked=True,
+            )
+            self.assertIsNotNone(out)
+            wf_router.route_inplace.assert_called_once()
+            self.assertEqual(wf_router.route_inplace.call_args.kwargs["my_rank"], -1)
+            self.assertEqual(wf_router.route_inplace.call_args.kwargs["rank_seed"], 0)
+
+        # native_ep_dispatch_algorithm_for_auto never delegates to static on a2a=none.
+        static_mlb = SimpleNamespace(
+            routing_pipeline=SimpleNamespace(
+                policies=("static",),
+                input_transform=None,
+                placement_policy=None,
+            )
+        )
+        with (
+            context.override_server_args(
+                moe_load_balancer_algorithm="auto",
+                moe_a2a_backend="none",
+            ),
+            context.resources.override(moe_load_balancer=static_mlb),
+        ):
+            self.assertEqual(native_ep_dispatch_algorithm_for_auto(), "dynamic")
+
 
 if __name__ == "__main__":
     unittest.main()

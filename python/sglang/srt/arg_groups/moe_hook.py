@@ -497,11 +497,24 @@ def handle_a2a_moe(server_args: Any):
     run_post_process_pass(server_args, validate_ascend_ops_config)
 
     a2a_backend = resolved_view(server_args).moe_a2a_backend
+    ep_size = resolved_view(server_args).ep_size
     if pipeline is not None and pipeline.capabilities.requires_post_topk_routing:
-        if a2a_backend == "none":
+        if a2a_backend == "none" and (ep_size is None or ep_size <= 1):
             raise ValueError(
-                "--moe-load-balancer-algorithm requires a MoE A2A backend "
+                "--moe-load-balancer-algorithm requires a MoE A2A backend or ep_size > 1 "
                 "to dispatch each token to its selected physical replica."
+            )
+        if (
+            a2a_backend == "none"
+            and not pipeline.is_auto
+            and pipeline.capabilities.requires_rank_dispatch_map
+        ):
+            raise ValueError(
+                f"--moe-load-balancer-algorithm {pipeline.name!r} picks a "
+                "different physical replica per rank, which only holds up when an "
+                "a2a backend routes each token to a single rank. Use a "
+                "rank-invariant algorithm (such as 'auto', 'local_waterfill', "
+                "'dynamic', or 'lplb') with --moe-a2a-backend none."
             )
     if pipeline is not None and pipeline.capabilities.routes_shared_expert:
         declare_resolution(

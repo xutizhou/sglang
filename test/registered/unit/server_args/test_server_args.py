@@ -3779,6 +3779,50 @@ class TestLoadBalancerBackendSelection(CustomTestCase):
                         _a2a_backend_overrides(args), {"moe_a2a_backend": "megamoe"}
                     )
 
+    def test_standard_ep_a2a_none_validation(self):
+        cuda_platform = dict(
+            is_cuda=True, is_hip=False, is_musa=False, is_npu=False, is_xpu=False
+        )
+        with override_platform(**cuda_platform):
+            # ep_size <= 1 with a2a=none is rejected.
+            for algo in ("auto", "local_waterfill", "dynamic"):
+                with self.subTest(rejected_ep1=algo):
+                    with self.assertRaisesRegex(
+                        ValueError, "requires a MoE A2A backend or ep_size > 1"
+                    ):
+                        handle_a2a_moe(
+                            ServerArgs(
+                                model_path="dummy",
+                                moe_load_balancer_algorithm=algo,
+                                moe_a2a_backend="none",
+                                ep_size=1,
+                            )
+                        )
+
+            # Standard EP (ep_size > 1, a2a=none) accepts rank-invariant policies and auto.
+            for algo in ("auto", "local_waterfill", "dynamic", "lplb"):
+                with self.subTest(allowed_ep8=algo):
+                    args = ServerArgs(
+                        model_path="dummy",
+                        moe_load_balancer_algorithm=algo,
+                        moe_a2a_backend="none",
+                        ep_size=8,
+                    )
+                    handle_a2a_moe(args)
+
+            # Rank-dependent static policy is rejected on a2a=none even when ep_size > 1.
+            with self.assertRaisesRegex(
+                ValueError, "different physical replica per rank"
+            ):
+                handle_a2a_moe(
+                    ServerArgs(
+                        model_path="dummy",
+                        moe_load_balancer_algorithm="static",
+                        moe_a2a_backend="none",
+                        ep_size=8,
+                    )
+                )
+
 
 class TestPrefillOnlyDisableKvCache(unittest.TestCase):
     """Validation for --prefill-only-disable-kv-cache.
