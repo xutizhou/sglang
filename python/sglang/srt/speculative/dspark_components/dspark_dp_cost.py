@@ -3,18 +3,14 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 import math
-import os
-import time
 from collections import deque
 from pathlib import Path
 
 import torch
 
 from sglang.srt.speculative.dspark_components.dspark_live_cost import (
-    PERSIST_SECONDS,
     LiveBlockCost,
 )
 
@@ -65,6 +61,7 @@ class DpLiveBlockCost(LiveBlockCost):
 
     def __init__(self, path, gamma, planner, server_args):
         from sglang.srt.environ import envs
+        from sglang.srt.layers.dp_attention import require_mlp_tp_gather
         from sglang.srt.managers.scheduler_components.dp_attn import (
             should_skip_scheduler_all_gather,
         )
@@ -77,12 +74,13 @@ class DpLiveBlockCost(LiveBlockCost):
             or parallel.attn_dp_size != parallel.tp_size
             or parallel.pp_size != 1
             or get_schedule().disable_overlap_schedule
+            or not require_mlp_tp_gather()
             or should_skip_scheduler_all_gather(parallel.num_dp_ranks)
         ):
             raise ValueError(
                 "DP live costs require TP=attention-DP, CP1, PP1 and overlap DP synchronization"
             )
-        if os.environ.get("SGLANG_DSPARK_LIVE_COST_MODEL", "cells") != "fit":
+        if envs.SGLANG_DSPARK_LIVE_COST_MODEL.get() != "fit":
             raise ValueError("DP live costs currently require the fitted model")
         identity = {
             "dp_implementation": hashlib.sha256(
@@ -325,7 +323,7 @@ class DpLiveBlockCost(LiveBlockCost):
         budget_planner = self.planner._budget_planner
         budget_planner.last_survival = None
         size = batch.batch_size()
-        decode = batch.forward_mode.is_decode() and not batch.is_extend_in_batch
+        decode = batch.forward_mode.is_decode()
         ranks = self._gather_step_metadata(batch)
         sizes = [r["size"] for r in ranks]
         maximum = max(sizes)
@@ -366,13 +364,18 @@ class DpLiveBlockCost(LiveBlockCost):
             raise RuntimeError(chosen["error"])
         self.prepared = chosen
         self.policy_phase = chosen["phase"]
+        # A decode rank can still run verification alongside a peer's prefill.
+        # Its mixed header has count zero, so discard any previous trimmed plan.
         if batch.spec_info is not None and decode:
-            budget = chosen["budgets"][self.dp_rank]
+            budget = (
+                None if batch.is_extend_in_batch else chosen["budgets"][self.dp_rank]
+            )
             batch.spec_info.verify_token_budget = budget
             batch.spec_info.verify_priority_rows = None
             if (
                 self.protect_tail
                 and chosen["phase"] == "priced"
+                and budget is not None
                 and 0 < budget < size * self.gamma
             ):
                 rows = self._priority_rows(batch.reqs, self.min_cap_hits)
@@ -382,30 +385,19 @@ class DpLiveBlockCost(LiveBlockCost):
         else:
             batch.global_spec_verify_tier_num_tokens = None
         batch.spec_verify_tier_num_tokens = (
-            sizes[self.dp_rank] + chosen["budgets"][self.dp_rank]
+            size * (self.gamma + 1)
+            if decode and batch.is_extend_in_batch
+            else sizes[self.dp_rank] + chosen["budgets"][self.dp_rank]
         )
         # On a pure low-load decode the common tier is exactly max(B) * (gamma+1).
         # The existing uniform layout cache keys on both local B and this global B.
-        self.uniform_fallback = chosen["use_tier"] and chosen["phase"] == "fallback"
+        self.uniform_fallback = chosen["phase"] == "fallback"
         if self.rank == self.source_rank:
+            # Bound the cache cardinality independently of the DP rank count.
             self.policy_counts[
-                f"{chosen['phase']}:sizes={tuple(row['size'] for row in ranks)}:hint={chosen['hint']}"
+                f"{chosen['phase']}:bs={maximum}:hint={chosen['hint']}"
             ] += 1
             self._persist()
-
-    def _persist(self):
-        if (
-            not self.history.has_measurements
-            or time.monotonic() - self._persisted_at < PERSIST_SECONDS
-        ):
-            return
-        payload = self.history.dump()
-        payload["policy_observations"] = dict(self.policy_counts)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(payload, indent=2))
-        temporary.replace(self.path)
-        self._persisted_at = time.monotonic()
 
     def begin(self, bs, context=None):
         if self.prepared is None:

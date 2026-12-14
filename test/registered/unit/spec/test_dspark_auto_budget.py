@@ -1,13 +1,16 @@
 """Host policy and Gloo collective contracts for opt-in DSpark Auto Budget."""
 
 import itertools
+import json
 import math
 import os
 import socket
 import sys
+import tempfile
 import unittest
-from collections import deque
+from collections import Counter, deque
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -24,6 +27,7 @@ from sglang.srt.speculative.dspark_components.dspark_live_cost import (
     BlockCostHistory,
     FittedCostHistory,
     LiveBlockCost,
+    _runtime_fingerprint,
     create_live_block_cost,
 )
 from sglang.srt.speculative.dspark_components.dspark_step_cost import StepCostFit
@@ -70,6 +74,21 @@ class TestStepCostFit(unittest.TestCase):
         restored.restore(fit.dump())
         self.assertEqual(restored.dump(), fit.dump())
         self.assertEqual(restored.ready, fit.ready)
+
+    def test_corrupt_snapshot_does_not_replace_valid_state(self):
+        fit = StepCostFit()
+        fit.observe(bs=2, graph_tokens=4, ms=2.5)
+        expected = fit.dump()
+        for key, bad in (
+            ("xx", [[1]]),
+            ("xy", [0, math.inf, 0]),
+            ("coefficients", [math.nan, 1, 2]),
+            ("cells", [[2, 4, -1, 1]]),
+            ("num_observes", -1),
+        ):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                fit.restore({**expected, key: bad})
+            self.assertEqual(fit.dump(), expected)
 
     def test_host_fit_ignores_torch_default_device(self):
         # A serving process may set its default to CUDA. Host fitting must not
@@ -136,9 +155,52 @@ class TestCostHistories(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "captured"):
             FittedCostHistory(2, {}, lambda: []).record(1, 0, 0, 0.01)
 
+    def test_runtime_identity_excludes_secrets_and_tracks_tiers(self):
+        with patch.dict(os.environ, {"SGLANG_RAGGED_VERIFY_EXTRA_TIERS": "4,8"}):
+            before = _runtime_fingerprint()
+            os.environ["SGLANG_ADMIN_API_KEY"] = "test-only"
+            os.environ["SGLANG_DSPARK_LIVE_COST_PATH"] = "new.json"
+            self.assertEqual(_runtime_fingerprint(), before)
+            os.environ["SGLANG_RAGGED_VERIFY_EXTRA_TIERS"] = "8,16"
+            self.assertNotEqual(_runtime_fingerprint(), before)
+
+    def test_cache_write_failure_is_nonfatal_and_preserves_previous_file(self):
+        cost = LiveBlockCost.__new__(LiveBlockCost)
+        cost.history = BlockCostHistory(2, {})
+        cost.history.record(2, 0, 4, 0.01)
+        cost.policy_counts = Counter()
+        with tempfile.TemporaryDirectory() as directory:
+            cost.path = Path(directory) / "cost.json"
+            cost._persisted_at = -math.inf
+            cost._persist()
+            snapshot = json.loads(cost.path.read_text())
+            self.assertEqual(snapshot["cells"], cost.history.dump()["cells"])
+            cost.history.record(2, 0, 0, 0.005)
+            cost._persisted_at = -math.inf
+            with (
+                patch.object(Path, "replace", side_effect=OSError),
+                self.assertLogs(level="WARNING"),
+            ):
+                cost._persist()
+            self.assertEqual(json.loads(cost.path.read_text()), snapshot)
+            self.assertEqual(list(Path(directory).iterdir()), [cost.path])
+
     def test_disabled_factory_does_not_initialize_runtime(self):
         with patch.dict(os.environ, {"SGLANG_DSPARK_LIVE_COST_PATH": ""}):
             self.assertIsNone(create_live_block_cost(None, 5, None))
+
+    def test_fit_outside_capture_grid_skips_calibration(self):
+        cost = LiveBlockCost.__new__(LiveBlockCost)
+        cost.history = FittedCostHistory(2, {}, lambda: [2, 4, 6])
+        cost.rounds, cost.min_batch_size, cost.gamma = 1, 0, 2
+        cost.planner = SimpleNamespace(_budget_planner=SimpleNamespace())
+        cost.seed_rounds = {}
+        cost.prepare(3, 0)
+        self.assertEqual(cost.policy_phase, "fallback")
+        self.assertEqual(cost.planner._budget_planner.forced_budget_frac, 1.0)
+        cost.prepare(2, 0)
+        self.assertEqual(cost.policy_phase, "seed")
+        self.assertEqual(cost.planner._budget_planner.forced_budget_frac, 0.0)
 
     def test_full_budget_retains_uniform_layout(self):
         cost = LiveBlockCost.__new__(LiveBlockCost)
@@ -250,6 +312,24 @@ class TestDpState(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "diverged"):
             self.decision(self.make_cost(), ranks)
 
+    def test_priority_requires_slow_progress_and_optional_cap_hits(self):
+        reqs = [
+            SimpleNamespace(
+                spec_verify_ct=n,
+                spec_num_correct_drafts=correct,
+                spec_recent_cap_hits=hits,
+            )
+            for n, correct, hits in [(7, 0, 3), (8, 10, 3), (8, 9, 1), (8, 9, 3)]
+        ]
+        self.assertEqual(
+            DpLiveBlockCost._priority_rows(reqs).tolist(), [False, False, True, True]
+        )
+        self.assertEqual(
+            DpLiveBlockCost._priority_rows(reqs, 2).tolist(),
+            [False, False, False, True],
+        )
+        self.assertIsNone(DpLiveBlockCost._priority_rows(reqs, 3))
+
     def test_timing_waits_for_all_ranks_and_uses_slowest(self):
         cost = self.make_cost()
         recorded = []
@@ -274,36 +354,76 @@ def _gloo_budget_worker(rank, port):
     try:
         cost = DpLiveBlockCost.__new__(DpLiveBlockCost)
         cost.gamma, cost.dp_size, cost.dp_rank = 2, 2, rank
-        cost.rank, cost.source_rank, cost.step = rank, 0, 1
-        cost.group, cost.pending_steps, cost._ready_sample = (
-            dist.group.WORLD,
-            deque(),
-            None,
+        cost.rank, cost.source_rank, cost.step = rank, 0, 0
+        cost.group = dist.group.WORLD
+        cost.pending_steps, cost._ready_sample = deque(), None
+        cost.completed_steps, cost.seed_rounds = {}, {}
+        cost.policy_counts = Counter()
+        cost.min_batch_size, cost.protect_tail, cost.fuse_priced_steps = 2, False, False
+        cost.history = FittedCostHistory(2, {}, lambda: [2, 4, 6])
+        cost._persisted_at = math.inf
+        planner = SimpleNamespace(carry_steps=0, note_non_decode_step=lambda: None)
+
+        def prepare(batch, future_map):
+            planner.last_survival = torch.tensor([[0.9, 0.7]] * batch.batch_size())
+
+        cost.planner = SimpleNamespace(
+            model_runner=None, _budget_planner=planner, prepare_verify_budget=prepare
         )
         batch = SimpleNamespace(
             batch_size=lambda: rank * 2,
-            forward_mode=SimpleNamespace(is_decode=lambda: True),
+            forward_mode=SimpleNamespace(is_decode=lambda: rank == 1),
             is_extend_in_batch=False,
-            spec_info=None,
+            spec_info=SimpleNamespace(future_indices=None) if rank else None,
             spec_dp_cost_metadata=None,
             seq_lens_cpu=torch.tensor([1024, 1024]),
+            grammar_needs_sync=lambda: False,
         )
-        ranks = cost._gather_step_metadata(batch)
-        assert [r["size"] for r in ranks] == [0, 2]
-        cost._gather_survival(
-            ranks, rank * 2, 2, torch.tensor([[0.9, 0.7]] * (rank * 2))
-        )
-        decision = [
-            select_joint_budget(
-                [r["survival"] for r in ranks], 2, [2, 4, 6], lambda n: n / 100
-            )
-            if rank == 0
-            else None
-        ]
-        dist.broadcast_object_list(decision, src=0, group=cost.group)
-        hint, budgets = decision[0]
-        assert budgets[0] == 0
-        assert all(n + b <= hint for n, b in zip((0, 2), budgets))
+        module = SimpleNamespace(ragged_capture_max_slots=lambda **_: 2)
+        with patch.dict(
+            sys.modules,
+            {"sglang.srt.speculative.dspark_components.dspark_planner": module},
+        ):
+            cost.prepare_overlap(batch, None)
+            assert cost.policy_phase == "seed"
+            assert batch.global_spec_verify_tier_num_tokens == [2, 2]
+            assert cost.prepared["budgets"] == [0, 0]
+            if rank == 0:
+                for _ in range(30):
+                    for budget in (0, 2, 4):
+                        cost.history.record(2, 1, budget, 0.01 + budget * 0.002)
+            cost.prepare_overlap(batch, None)
+            assert cost.policy_phase == "priced"
+            assert batch.global_spec_verify_tier_num_tokens == [6, 6]
+            if rank:
+                batch.spec_info.verify_token_budget = 1
+                batch.spec_info.verify_priority_rows = torch.ones(2, dtype=torch.bool)
+            batch.is_extend_in_batch = True
+            cost.prepare_overlap(batch, None)
+            assert cost.policy_phase == "fallback"
+            assert batch.global_spec_verify_tier_num_tokens is None
+            if rank:
+                assert batch.spec_verify_tier_num_tokens == 6
+                assert batch.spec_info.verify_token_budget is None
+                assert batch.spec_info.verify_priority_rows is None
+            batch.is_extend_in_batch = False
+            batch.batch_size = lambda: rank
+            header = torch.tensor(cost.prepare_dp_cost_header(batch))
+            both = torch.empty((2, header.numel()), dtype=header.dtype)
+            dist.all_gather_into_tensor(both.flatten(), header)
+            batch.spec_dp_cost_metadata = both
+            with patch.object(
+                dist,
+                "all_gather_into_tensor",
+                side_effect=AssertionError("duplicate gather"),
+            ):
+                cost.prepare_overlap(batch, None)
+            assert batch.spec_dp_cost_metadata is None
+            assert cost.uniform_fallback and cost.prepared["budgets"] == [0, 2]
+            assert batch.global_spec_verify_tier_num_tokens == [3, 3]
+            batch.batch_size = lambda: rank * 2
+            cost.prepare_overlap(batch, None)
+            assert cost.policy_phase == "priced"
     finally:
         dist.destroy_process_group()
 

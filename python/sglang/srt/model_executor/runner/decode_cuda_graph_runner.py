@@ -293,6 +293,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     attention_variant_sizes: Optional[frozenset[int]] = None
     # The target-verify logits formats, (None,) unless the target shards its verify
     logits_graph_variants: tuple = (None,)
+    capture_num_tokens: Optional[list[int]] = None
     _verify_logits_processor: Optional[LogitsProcessor] = None
     # Set in __init__: which DSpark runner's prep the glue graph serves past the guard.
     _draft_metadata_glue = False
@@ -469,7 +470,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             and (self.capture_forward_mode == ForwardMode.TARGET_VERIFY)
             and not self.model_runner.is_draft_worker
         )
-        self.capture_num_tokens: Optional[list[int]] = (
+        self.capture_num_tokens = (
             self._build_ragged_verify_token_buckets()
             if self.ragged_verify_mode
             else None
@@ -1414,13 +1415,26 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             empty_cache=False,
         )
         # Reverse so cuda graphs share memory better.
+        sizes = self.capture_num_tokens or self.capture_bs
         capture_range = (
-            tqdm.tqdm(list(reversed(self.capture_bs)))
+            tqdm.tqdm(list(reversed(sizes)))
             if get_parallel().tp_rank == 0
-            else reversed(self.capture_bs)
+            else reversed(sizes)
         )
         lora_variants = ("lora", "nolora") if self.record_nolora_graph else (None,)
-        for bs in capture_range:
+        for size in capture_range:
+            # Compact graphs are keyed by tokens. Their attention variants
+            # must use the same padded slot count as replay.
+            if self.capture_num_tokens is not None:
+                num_tokens = size
+                bs = self._ragged_capture_slots(size)
+                enable_compile = (
+                    size <= max(self.compile_bs, default=0) * self.captured_req_width
+                )
+            else:
+                bs = size
+                num_tokens = bs * self.captured_req_width
+                enable_compile = bs in self.compile_bs
             attention_variants = (
                 self.attention_graph_variants.capture_labels
                 if self._attention_varies_at(bs)
@@ -1442,7 +1456,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                         _set_capture_attention_variant(attention_variant)
                         for logits_variant in self.logits_graph_variants:
                             self._set_profile_trace_tag(
-                                bs,
+                                size,
                                 variant_label,
                                 attention_variant,
                                 logits_variant,
@@ -1451,58 +1465,16 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                                 capture_logits_variant(logits_variant),
                                 self.backend.prepare_capture_forward(
                                     self.model_runner.model,
-                                    enable_compile=bs in self.compile_bs,
-                                    num_tokens=bs * self.captured_req_width,
-                                    tp_group=get_parallel().tp_group,
-                                ) as forward,
-                            ):
-                                self.capture_one_shape(
-                                    bs,
-                                    forward,
-                                    variant_label,
-                                    attention_variant,
-                                )
-        _set_capture_attention_variant(None)
-        self._capture_extra_ragged_tiers(lora_variants)
-
-    def _capture_extra_ragged_tiers(self, lora_variants) -> None:
-        """Capture compact tiers between the uniform verification shapes."""
-        if not self.ragged_verify_mode:
-            return
-        uniform_tiers = {bs * self.captured_req_width for bs in self.capture_bs}
-        compile_max_tokens = max(self.compile_bs, default=0) * self.captured_req_width
-        for num_tokens in reversed(self.capture_num_tokens):
-            if num_tokens in uniform_tiers:
-                continue
-            slots = self._ragged_capture_slots(num_tokens)
-            attention_variants = (
-                self.attention_graph_variants.capture_labels
-                if self._attention_varies_at(slots)
-                else (None,)
-            )
-            for variant_label in lora_variants:
-                with capture_lora_variant(variant_label):
-                    for attention_variant in attention_variants:
-                        _set_capture_attention_variant(attention_variant)
-                        for logits_variant in self.logits_graph_variants:
-                            self._set_profile_trace_tag(
-                                slots, variant_label, attention_variant, logits_variant
-                            )
-                            with (
-                                capture_logits_variant(logits_variant),
-                                self.backend.prepare_capture_forward(
-                                    self.model_runner.model,
-                                    enable_compile=num_tokens <= compile_max_tokens,
+                                    enable_compile=enable_compile,
                                     num_tokens=num_tokens,
                                     tp_group=get_parallel().tp_group,
                                 ) as forward,
                             ):
                                 self.capture_one_shape(
-                                    slots,
+                                    size,
                                     forward,
                                     variant_label,
                                     attention_variant,
-                                    num_tokens=num_tokens,
                                 )
         _set_capture_attention_variant(None)
 
@@ -1512,10 +1484,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         forward: Callable,
         variant_label: Optional[str] = None,
         attention_variant: Optional[str] = None,
-        num_tokens: Optional[int] = None,
     ):
-        if num_tokens is None:
-            num_tokens = size * self.captured_req_width
+        num_tokens = size if self.ragged_verify_mode else size * self.captured_req_width
         bs = self._ragged_capture_slots(num_tokens) if self.ragged_verify_mode else size
 
         # Sanity-check: --debug-cuda-graph requires breakable backend.

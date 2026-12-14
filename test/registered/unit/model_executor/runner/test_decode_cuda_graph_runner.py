@@ -441,6 +441,46 @@ class TestAttentionVariantSizes(CustomTestCase):
 class TestRaggedVerifyLayoutPerTier(CustomTestCase):
     """Every graph variant of a token tier must replay the staged live layout."""
 
+    def test_extra_tiers_use_token_keys_and_replay_slots(self):
+        import contextlib
+
+        runner = DecodeCudaGraphRunner.__new__(DecodeCudaGraphRunner)
+        runner.capture_bs, runner.compile_bs = [1, 2, 4], []
+        runner.max_bs, runner.captured_req_width = 4, 6
+        runner.record_nolora_graph = False
+        runner.model_runner = SimpleNamespace(model=None, device="cpu", gpu_id=0)
+        runner.attention_graph_variants = SimpleNamespace(
+            capture_labels=("short", "long")
+        )
+        runner.attention_variant_sizes = frozenset({4})
+        runner.backend = SimpleNamespace(
+            prepare_capture_forward=lambda *a, **k: contextlib.nullcontext(
+                k["num_tokens"]
+            )
+        )
+        captured = []
+        runner.capture_one_shape = lambda key, tokens, lora, label: captured.append(
+            (key, tokens, label)
+        )
+        with (
+            mock.patch.dict(
+                os.environ, {"SGLANG_RAGGED_VERIFY_EXTRA_TIERS": "0,2,8,8,12,25"}
+            ),
+            mock.patch.object(
+                mod,
+                "get_parallel",
+                return_value=SimpleNamespace(tp_rank=1, tp_group=None),
+            ),
+            mock.patch.object(mod, "get_available_gpu_memory", return_value=0),
+        ):
+            runner.capture_num_tokens = runner._build_ragged_verify_token_buckets()
+            runner._capture_one_stream()
+        self.assertEqual(
+            captured,
+            [(t, t, label) for t in (24, 12, 8, 6) for label in ("short", "long")]
+            + [(2, 2, None)],
+        )
+
     def test_replay_stages_layout_of_every_variant(self):
         import torch
 

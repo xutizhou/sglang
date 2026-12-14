@@ -3092,6 +3092,7 @@ class Scheduler(
             track_spec_cap_hits=(
                 self.spec_algorithm.is_dspark()
                 and get_parallel().attn_dp_enabled
+                and bool(envs.SGLANG_DSPARK_LIVE_COST_PATH.get())
                 and envs.SGLANG_DSPARK_ENABLE_DP_TAIL_PROTECTION.get()
                 and envs.SGLANG_DSPARK_DP_TAIL_MIN_CAP_HITS.get() > 0
             ),

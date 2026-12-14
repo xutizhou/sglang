@@ -1,6 +1,7 @@
 import functools
 import types
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -433,6 +434,38 @@ def _fake_compact_planner(
 
 
 class TestBudgetTierSelection(CustomTestCase):
+    def test_live_cost_is_not_verify_all_with_flat_sps(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.speculative.dspark_components import dspark_planner as mod
+
+        spec = types.SimpleNamespace(
+            speculative_dspark_align_verify_tokens_to_graph_tier=False,
+            speculative_dspark_confidence_sts_path=None,
+            speculative_dspark_sps_table_path=None,
+        )
+        schedule = types.SimpleNamespace(
+            disable_overlap_schedule=False, max_running_requests=8
+        )
+        for path in ("", "cost.json"):
+            with (
+                self.subTest(path=path),
+                envs.SGLANG_DSPARK_LIVE_COST_PATH.override(path),
+                envs.SGLANG_RAGGED_VERIFY_MODE.override("compact"),
+                patch.object(mod, "get_spec", return_value=spec),
+                patch.object(mod, "get_schedule", return_value=schedule),
+                patch.object(mod, "is_dp_attention_enabled", return_value=False),
+            ):
+                planner = mod.DSparkVerifyPlanner(
+                    draft_model=types.SimpleNamespace(confidence_head=object()),
+                    gamma=5,
+                    model_runner=None,
+                    device="cpu",
+                    tp_rank=0,
+                    verify_num_draft_tokens=6,
+                    tp_sync=None,
+                )
+                self.assertEqual(planner.is_verify_all, not path)
+
     def test_floor_uses_tier_hint_capped_at_uniform_window(self):
         from sglang.srt.speculative.dspark_components.dspark_planner import (
             verify_layout_graph_num_tokens_floor,

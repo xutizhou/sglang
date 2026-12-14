@@ -101,6 +101,7 @@ class TestDPBalanceStats(CustomTestCase):
         get_idle_batch=None,
         sync_wait_carry=None,
         wait_seconds=None,
+        prepare_spec_dp_cost_header=None,
     ):
         if reqs is None:
             # One-token rows, the shortest a decode row can be.
@@ -179,7 +180,28 @@ class TestDPBalanceStats(CustomTestCase):
                 disable_overlap_schedule=True,
                 offload_tags=set(),
                 sync_wait_carry=sync_wait_carry,
+                prepare_spec_dp_cost_header=prepare_spec_dp_cost_header,
             )
+
+    def test_idle_rank_receives_cost_header_without_changing_token_counts(self):
+        header = (7, 0, 0, 0, 6, 12, 1, 48, 12345678)
+        idle = SimpleNamespace(
+            forward_mode=ForwardMode.IDLE, reqs=[], dp_balance_stats=None
+        )
+        result = self._prepare_dp2_batch(
+            None,
+            local_tokens=0,
+            peer_tokens=4,
+            get_idle_batch=lambda: idle,
+            prepare_spec_dp_cost_header=lambda batch: header,
+        )
+        self.assertIs(result, idle)
+        self.assertEqual(result.global_num_tokens, [0, 4])
+        self.assertEqual(result.spec_dp_cost_metadata.tolist(), [list(header)] * 2)
+        self._prepare_dp2_batch(
+            None, local_tokens=0, peer_tokens=4, get_idle_batch=lambda: idle
+        )
+        self.assertIsNone(idle.spec_dp_cost_metadata)
 
     def test_attached_to_batch_after_dp_gather(self):
         result = self._prepare_dp2_batch(

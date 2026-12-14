@@ -1136,8 +1136,11 @@ class TestDecodePrebuilt(unittest.TestCase):
         scheduler.enable_hisparse = False
         scheduler.scheduler_stage_metrics = None
         scheduler.update_running_batch = lambda batch: batch
+        scheduler.require_mlp_sync = True
         scheduler.dp_attn_adapter = SimpleNamespace(
-            maybe_prepare_mlp_sync_batch=lambda batch: batch
+            maybe_prepare_mlp_sync_batch=MagicMock(
+                side_effect=lambda batch, *, need_sync: batch
+            )
         )
         kept = FakeReq(
             rid="kept",
@@ -1187,6 +1190,9 @@ class TestDecodePrebuilt(unittest.TestCase):
                 )
             )
 
+        scheduler.dp_attn_adapter.maybe_prepare_mlp_sync_batch.assert_called_once_with(
+            plan.running_batch, need_sync=True
+        )
         self.assertEqual(plan.running_batch.reqs, [kept])
         self.assertEqual(lists_of(kept), [ListKind.DECODING])
 

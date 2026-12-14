@@ -64,6 +64,9 @@ from sglang.srt.speculative.dspark_components.dspark_kv_inject import (
     TargetHiddenKvInjector,
     prewarm_target_hidden_projection,
 )
+from sglang.srt.speculative.dspark_components.dspark_live_cost import (
+    create_live_block_cost,
+)
 from sglang.srt.speculative.dspark_components.dspark_observability import (
     DsparkStepObservers,
     InfoSegment,
@@ -521,7 +524,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             raise ValueError(
                 "SGLANG_SIMULATE_ACC_LEN>1.0 with DSpark requires a verify-all "
                 "schedule (SGLANG_RAGGED_VERIFY_MODE=static, or =compact with the "
-                "uninitialized/flat SPS table): a constant simulated correct_len>0 "
+                "uninitialized/flat SPS table and live costs disabled): a constant "
+                "simulated correct_len>0 "
                 "can exceed a trimmed request's verify budget (cap-accept, or "
                 "compact with a profiled SPS table) and break the cutoff/cap "
                 "accounting. SGLANG_SIMULATE_ACC_LEN=1.0 yields correct_len=0 "
@@ -547,9 +551,6 @@ class DSparkWorkerV2(BaseSpecWorker):
 
         self._forced_budget_frac: Optional[float] = None
         self._need_mamba_verify_commit = False
-        from sglang.srt.speculative.dspark_components.dspark_live_cost import (
-            create_live_block_cost,
-        )
 
         self._live_block_cost = create_live_block_cost(
             self._verify_planner, self.gamma, server_args

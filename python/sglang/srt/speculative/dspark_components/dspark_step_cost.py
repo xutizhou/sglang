@@ -124,16 +124,32 @@ class StepCostFit:
         }
 
     def restore(self, data: dict) -> None:
-        self._cells = {
-            (int(bs), int(tokens)): CostCell(ms=float(ms), num_samples=int(n))
-            for bs, tokens, ms, n in data["cells"]
-        }
-        self._xx = torch.tensor(data["xx"], dtype=torch.float64, device="cpu")
-        self._xy = torch.tensor(data["xy"], dtype=torch.float64, device="cpu")
-        self._coefficients = tuple(float(v) for v in data["coefficients"])
-        self.num_samples = int(data["num_samples"])
-        self.num_observes = int(data["num_observes"])
-        self._tiers_seen = {int(t) for t in data["tiers_seen"]}
+        cells = {}
+        for bs, tokens, ms, count in data["cells"]:
+            if not (0 < bs <= tokens and count > 0 and math.isfinite(ms) and ms > 0):
+                raise ValueError("Invalid fitted DSpark cost cell")
+            cells[int(bs), int(tokens)] = CostCell(ms=float(ms), num_samples=int(count))
+        xx = torch.tensor(data["xx"], dtype=torch.float64, device="cpu")
+        xy = torch.tensor(data["xy"], dtype=torch.float64, device="cpu")
+        coefficients = tuple(float(v) for v in data["coefficients"])
+        samples, observes = int(data["num_samples"]), int(data["num_observes"])
+        tiers = {int(t) for t in data["tiers_seen"]}
+        if (
+            xx.shape != (3, 3)
+            or xy.shape != (3,)
+            or len(coefficients) != 3
+            or not torch.isfinite(xx).all()
+            or not torch.isfinite(xy).all()
+            or not all(map(math.isfinite, coefficients))
+            or not 0 <= samples <= observes
+            or observes != sum(cell.num_samples for cell in cells.values())
+            or tiers != {t for (_, t), cell in cells.items() if cell.settled}
+        ):
+            raise ValueError("Invalid fitted DSpark cost state")
+        self._cells, self._xx, self._xy = cells, xx, xy
+        self._coefficients = coefficients
+        self.num_samples, self.num_observes = samples, observes
+        self._tiers_seen = tiers
 
     def describe(self) -> str:
         fixed, per_request, per_token = self._coefficients

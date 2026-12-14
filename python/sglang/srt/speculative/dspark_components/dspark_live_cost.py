@@ -2,8 +2,8 @@
 
 Unlike an autoregressive drafter, DSpark always pays for its complete block.
 Measure the decode span (draft, verify and commit) at several verify budgets.
-DP1/PP1 is required. Overlap support is explicitly enabled and prepares costs
-before the scheduler consumes delayed confidence, then times the worker span.
+TP-only calibration and attention-DP joint pricing both require PP1.
+Overlap prepares costs before the scheduler consumes delayed confidence.
 """
 
 from __future__ import annotations
@@ -13,16 +13,37 @@ import hashlib
 import json
 import logging
 import math
-import os
+import tempfile
 import time
 from collections import Counter
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from sglang.srt.environ import envs, exportable_env_vars
+
 logger = logging.getLogger(__name__)
 
 # Arbitrary; the cache file is a restart aid, not a per-sync log.
 PERSIST_SECONDS = 10.0
+
+
+def _runtime_fingerprint() -> str:
+    # Cache identity must not persist environment values or depend on secrets.
+    flags = {
+        key: value
+        for key, value in exportable_env_vars().items()
+        if key.startswith("SGLANG_")
+        and key
+        not in {
+            "SGLANG_RUN_ID",
+            "SGLANG_DSPARK_LIVE_COST_PATH",
+            "SGLANG_DSPARK_HEAD_CAPTURE_PATH",
+            "SGLANG_DSPARK_DEBUG_DUMP",
+            "SGLANG_CACHE_DIR",
+            "SGLANG_JIT_CACHE_DIR",
+        }
+    }
+    return hashlib.sha256(json.dumps(flags, sort_keys=True).encode()).hexdigest()
 
 
 @dataclass
@@ -31,8 +52,6 @@ class CostCell:
     samples: int = 0
 
     def update(self, seconds: float):
-        if not math.isfinite(seconds) or seconds <= 0:
-            return
         if self.samples < 3:
             self.seconds = seconds if not self.samples else min(self.seconds, seconds)
         else:
@@ -59,7 +78,8 @@ class BlockCostHistory:
     def record(self, bs: int, context_bin: int, budget: int, seconds: float):
         if bs <= 0 or not 0 <= budget <= bs * self.gamma:
             raise ValueError("Invalid batch/budget")
-        self.cells.setdefault((bs, context_bin, budget), CostCell()).update(seconds)
+        if math.isfinite(seconds) and seconds > 0:
+            self.cells.setdefault((bs, context_bin, budget), CostCell()).update(seconds)
 
     def curve(self, bs: int, context_bin: int):
         points = sorted(
@@ -165,8 +185,10 @@ class FittedCostHistory:
             raise ValueError("Invalid batch/budget")
         if not math.isfinite(seconds) or seconds <= 0:
             return
-        fit = self.fits.setdefault(context_bin, self._new_fit())
-        fit.observe(bs=bs, graph_tokens=self._tier(bs + budget), ms=1000 * seconds)
+        tier = self._tier(bs + budget)
+        if context_bin not in self.fits:
+            self.fits[context_bin] = self._new_fit()
+        self.fits[context_bin].observe(bs=bs, graph_tokens=tier, ms=1000 * seconds)
 
     def curve(self, bs: int, context_bin: int):
         fit = self.fits.get(context_bin)
@@ -233,7 +255,7 @@ class LiveBlockCost:
             parallel.attn_dp_enabled and not self.supports_attention_dp
         ) or parallel.pp_group.world_size != 1:
             raise ValueError("Live DSpark costs require DP1, PP1")
-        if self.overlap and os.environ.get("SGLANG_DSPARK_LIVE_COST_OVERLAP") != "1":
+        if self.overlap and not envs.SGLANG_DSPARK_LIVE_COST_OVERLAP.get():
             raise ValueError(
                 "Use --disable-overlap-schedule or explicitly enable "
                 "SGLANG_DSPARK_LIVE_COST_OVERLAP=1"
@@ -271,32 +293,13 @@ class LiveBlockCost:
             "kv_dtype": str(server_args.kv_cache_dtype),
             "attention": str(server_args.attention_backend),
             "moe": str(server_args.moe_runner_backend),
-            "candidate": os.environ.get("SGLANG_DSPARK_CANDIDATE_PATH", ""),
-            "candidate_rank": os.environ.get("SGLANG_DSPARK_CANDIDATE_RANK", ""),
-            "candidate_count": os.environ.get("SGLANG_DSPARK_CANDIDATE_COUNT", ""),
-            "greedy_draft": os.environ.get("SGLANG_DSPARK_USE_GREEDY_DRAFT", ""),
+            "runtime_fingerprint": _runtime_fingerprint(),
             "graph_sizes": str(getattr(server_args, "cuda_graph_bs", None)),
         }
         identity["cuda"] = torch.version.cuda
         identity["implementation"] = hashlib.sha256(
             Path(__file__).read_bytes()
         ).hexdigest()
-        identity["runtime_flags"] = {
-            key: value
-            for key, value in sorted(os.environ.items())
-            if key.startswith("SGLANG_")
-            and key
-            not in {
-                # The engine generates a new offloader namespace on every launch.
-                "SGLANG_RUN_ID",
-                "SGLANG_DSPARK_LIVE_COST_PATH",
-                "SGLANG_DSPARK_HEAD_CAPTURE_PATH",
-                "SGLANG_DSPARK_DEBUG_DUMP",
-                "SGLANG_CACHE_DIR",
-                "SGLANG_JIT_CACHE_DIR",
-            }
-        }
-        from sglang.srt.environ import envs
         from sglang.srt.speculative.dspark_components.dspark_planner import (
             ragged_capture_num_tokens,
         )
@@ -320,9 +323,7 @@ class LiveBlockCost:
             else BlockCostHistory(gamma, identity)
         )
         self.gamma, self.planner = gamma, planner
-        self.min_batch_size = int(
-            os.environ.get("SGLANG_DSPARK_LIVE_COST_MIN_BATCH_SIZE", "0")
-        )
+        self.min_batch_size = envs.SGLANG_DSPARK_LIVE_COST_MIN_BATCH_SIZE.get()
         if self.min_batch_size < 0:
             raise ValueError("Live cost minimum batch size must be nonnegative")
         # Sync scheduling has already copied this block's confidence to CPU.
@@ -339,22 +340,25 @@ class LiveBlockCost:
         self.rounds = 0
         self.seed_rounds = {}
         self.active = None
-        self.saved = False
         self.policy_counts = Counter()
         self.priced_contexts = set()
-        self.calibrating = True
         self.policy_phase = "seed"
-        self.round_periods = {}
-        self.previous_round = None
         self.prepared_key = None
-        if self.rank == self.source_rank and self.path.exists():
+        if self.rank == self.source_rank and self.path.is_file():
             try:
                 restored = self.history.restore(json.loads(self.path.read_text()))
                 if restored:
                     # Broadcasting a warm snapshot on startup is read-only.
                     self._persisted_at = time.monotonic()
                     logger.info("Restored DSpark cost history from %s", self.path)
-            except (ValueError, KeyError, TypeError, OSError):
+            except (
+                ValueError,
+                KeyError,
+                TypeError,
+                OSError,
+                OverflowError,
+                AttributeError,
+            ):
                 logger.warning(
                     "Ignoring unreadable live DSpark cost cache %s", self.path
                 )
@@ -365,24 +369,35 @@ class LiveBlockCost:
         import torch
 
         payload = [self.history.dump() if self.rank == self.source_rank else None]
-        if self.rank == self.source_rank:
-            payload[0]["policy_observations"] = dict(self.policy_counts)
-            payload[0]["round_period_observations"] = self.round_periods
         if self.group is not None:
             torch.distributed.broadcast_object_list(
                 payload, src=self.source_rank, group=self.group
             )
         if self.rank != self.source_rank:
             self.history.restore(payload[0])
-        elif (
-            self.history.has_measurements
-            and time.monotonic() - self._persisted_at >= PERSIST_SECONDS
+        else:
+            self._persist(payload[0])
+
+    def _persist(self, snapshot=None):
+        if (
+            not self.history.has_measurements
+            or time.monotonic() - self._persisted_at < PERSIST_SECONDS
         ):
-            self._persisted_at = time.monotonic()
+            return
+        self._persisted_at = time.monotonic()
+        payload = self.history.dump() if snapshot is None else snapshot
+        payload["policy_observations"] = dict(self.policy_counts)
+        # A cache write must never take the source rank out of a collective.
+        try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = self.path.with_suffix(".tmp")
-            temporary.write_text(json.dumps(payload[0], indent=2))
-            temporary.replace(self.path)
+            with tempfile.TemporaryDirectory(dir=self.path.parent) as directory:
+                temporary = Path(directory) / self.path.name
+                temporary.write_text(json.dumps(payload, allow_nan=False))
+                temporary.replace(self.path)
+        except (OSError, ValueError):
+            logger.warning(
+                "Could not persist DSpark cost cache %s", self.path, exc_info=True
+            )
 
     def prepare(self, bs, context):
         """Install this batch's curve before its CPU budget decision."""
@@ -400,14 +415,16 @@ class LiveBlockCost:
         if self.rounds % 32 == 0:
             self._sync()
         ctx = self.history.context_bin(context)
-        curve = self.history.curve(bs, ctx)
-        self.calibrating = curve is None
+        in_grid = True
+        if isinstance(self.history, FittedCostHistory):
+            tiers = self.history._resolve_tiers()
+            in_grid = bool(tiers) and bs * (self.gamma + 1) <= tiers[-1]
+        curve = self.history.curve(bs, ctx) if in_grid else None
         budget_planner = self.planner._budget_planner
-        if bs < self.min_batch_size:
+        if bs < self.min_batch_size or not in_grid:
             # Short-lived draining batches cannot amortize an exhaustive cost
             # sweep. Their draft cost dominates: preserve ordinary full-block
             # DSpark instead of repeatedly paying root-only calibration rounds.
-            self.calibrating = False
             self.policy_phase = "fallback"
             budget_planner.forced_budget_frac = 1.0
         elif curve is None:
@@ -496,20 +513,6 @@ class LiveBlockCost:
     def begin(self, bs, context=None):
         import torch
 
-        # Diagnostic only: this includes scheduler/prefill/idle work, so it is
-        # deliberately kept separate from the GPU-stream event measurements.
-        now = time.perf_counter()
-        if self.rank == self.source_rank and self.previous_round is not None:
-            previous_time, previous_bs, previous_ctx, previous_budget = (
-                self.previous_round
-            )
-            key = f"bs={previous_bs}:ctx={previous_ctx}:budget={previous_budget}"
-            cell = self.round_periods.setdefault(
-                key, {"count": 0, "total_seconds": 0.0}
-            )
-            cell["count"] += 1
-            cell["total_seconds"] += now - previous_time
-        self.round_begin_time = now
         if context is None:
             if not self.overlap or self.prepared_key is None:
                 raise RuntimeError(
@@ -526,7 +529,7 @@ class LiveBlockCost:
         self.rounds += 1
         start = (
             torch.cuda.Event(enable_timing=True)
-            if self.rank == self.source_rank
+            if self.rank == self.source_rank and self.policy_phase != "fallback"
             else None
         )
         if start is not None:
@@ -538,7 +541,6 @@ class LiveBlockCost:
 
         start, bs, ctx = self.active
         chosen = bs * self.gamma if budget is None else int(budget)
-        self.previous_round = (self.round_begin_time, bs, ctx, chosen)
         self.policy_counts[
             f"{self.policy_phase}:bs={bs}:ctx={ctx}:budget={chosen}"
         ] += 1
@@ -563,7 +565,7 @@ class LiveBlockCost:
 
 
 def create_live_block_cost(planner, gamma, server_args):
-    path = os.environ.get("SGLANG_DSPARK_LIVE_COST_PATH")
+    path = envs.SGLANG_DSPARK_LIVE_COST_PATH.get()
     if path:
         from sglang.srt.runtime_context import get_parallel
 

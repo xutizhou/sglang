@@ -160,9 +160,12 @@ class DSparkVerifyPlanner:
             sps_table = build_sps_cost_table(
                 verify_num_draft_tokens=self.verify_num_draft_tokens,
             )
+            flat_cost = (
+                is_uninitialized_sps_table(sps_table)
+                and not envs.SGLANG_DSPARK_LIVE_COST_PATH.get()
+            )
             self._is_verify_all = (
-                self._ragged_verify_mode is RaggedVerifyMode.COMPACT
-                and is_uninitialized_sps_table(sps_table)
+                self._ragged_verify_mode is RaggedVerifyMode.COMPACT and flat_cost
             )
             relay_lag_steps = (
                 0
@@ -206,9 +209,7 @@ class DSparkVerifyPlanner:
                         )
                     ),
                 )
-                if isinstance(sps_table, SpsCostTable) and is_uninitialized_sps_table(
-                    sps_table
-                ):
+                if isinstance(sps_table, SpsCostTable) and flat_cost:
                     logger.warning(
                         "DSpark SPS table is uninitialized (flat): the verify "
                         "budget degenerates to verify-all (zero scheduling gain). "
