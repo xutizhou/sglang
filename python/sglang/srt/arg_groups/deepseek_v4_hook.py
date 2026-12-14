@@ -408,8 +408,18 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             and cfg.enable_prefill_cp
             and cfg.cp_strategy == "interleave"
         )
+        verify_mode = read_ragged_verify_mode()
+        compact_pd_decode = (
+            envs.SGLANG_DSPARK_ENABLE_COMPACT_PD_DECODE.get()
+            and verify_mode is RaggedVerifyMode.COMPACT
+            and cfg.disaggregation_mode == "decode"
+            and cfg.disaggregation_transfer_backend == "mooncake"
+            and cfg.speculative_algorithm == "DSPARK"
+            and cfg.attn_dp_size == cfg.tp_size
+            and cfg.attn_dp_size > 1
+        )
         if (
-            read_ragged_verify_mode() is not RaggedVerifyMode.STATIC
+            (verify_mode is not RaggedVerifyMode.STATIC and not compact_pd_decode)
             or cfg.disaggregation_transfer_backend not in ("mooncake", "nixl", "mori")
             or (
                 (cfg.enable_prefill_cp or cfg.attn_cp_size != 1)
@@ -418,7 +428,9 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             or cfg.dcp_size != 1
         ):
             raise ValueError(
-                "DeepSeek-V4.1 DSpark PD requires static verify, Mooncake, NIXL, "
+                "DeepSeek-V4.1 DSpark PD requires static verify (or opt-in compact "
+                "Mooncake decode via SGLANG_DSPARK_ENABLE_COMPACT_PD_DECODE=1), "
+                "Mooncake, NIXL, "
                 "or MoRI, DCP=1, and CP=1 on decode. Prefill CP requires "
                 "--enable-prefill-cp with the interleave strategy. "
                 "DP attention is supported when "

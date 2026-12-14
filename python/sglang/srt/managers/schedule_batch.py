@@ -796,6 +796,7 @@ class Req(ReqDllmMixin):
         self.spec_num_block_accept_tokens = 0
 
         self.spec_num_cap_tokens = 0
+        self.spec_recent_cap_hits = 0
 
         # Acceptance histogram for speculative decoding.
         # List index = number of accepted tokens in a step, List value = count of steps with that many accepted tokens.
@@ -1014,6 +1015,12 @@ class Req(ReqDllmMixin):
                 [0] * (num_correct_drafts - len(self.spec_correct_drafts_histogram) + 1)
             )
         self.spec_correct_drafts_histogram[num_correct_drafts] += 1
+
+    def update_spec_cap_hit(self, cap_len: int, commit_len: int, full_width: int):
+        # Root-only rows were given no drafts. A full-width verify has no
+        # headroom, even when every proposed token was correct.
+        hit = 0 < cap_len < full_width and commit_len == cap_len
+        self.spec_recent_cap_hits = ((self.spec_recent_cap_hits << 1) | hit) & 0xFF
 
     def update_spec_cap_lens_histogram(self, cap_len: int):
         cap_len = int(cap_len)
@@ -1537,6 +1544,7 @@ class Req(ReqDllmMixin):
         # Increment retraction count before resetting other state. We should not reset this
         # since we are tracking the total number of retractions for each request.
         self.retraction_count += 1
+        self.spec_recent_cap_hits = 0
 
         self.prefix_len = 0
         self.routed_experts = None
@@ -2199,6 +2207,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # Full DP token vector retained for Aiter MegaMoE even when the normal MLP
     # TP gather path stores only this rank's token count.
     global_spec_verify_tier_num_tokens: Optional[List[int]] = None
+    # Rank-ordered CPU headers from the final attention-DP gather for this batch.
+    spec_dp_cost_metadata: Optional[torch.Tensor] = None
 
     # Member rows riding one forward; None whenever reqs and rows are 1:1.
     beam_tail: Optional[BeamTail] = None

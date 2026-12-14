@@ -2827,6 +2827,13 @@ class Scheduler(
             get_require_mlp_sync=lambda: self.require_mlp_sync,
             get_shutting_down=lambda: self.gracefully_exit,
             on_peer_shutdown=self.handle_peer_shutdown,
+            prepare_spec_dp_cost_header=(
+                self.draft_worker.get_dp_cost_header_prepare()
+                if self.spec_algorithm.is_dspark()
+                and self._confidence_budget_prepare is not None
+                and not self.future_map.needs_cpu_seq_lens
+                else None
+            ),
             **self._dp_drain_column_callbacks(),
         )
 
@@ -3082,6 +3089,12 @@ class Scheduler(
 
     def init_batch_result_processor(self) -> None:
         self.batch_result_processor = SchedulerBatchResultProcessor(
+            track_spec_cap_hits=(
+                self.spec_algorithm.is_dspark()
+                and get_parallel().attn_dp_enabled
+                and envs.SGLANG_DSPARK_ENABLE_DP_TAIL_PROTECTION.get()
+                and envs.SGLANG_DSPARK_DP_TAIL_MIN_CAP_HITS.get() > 0
+            ),
             is_generation=self.is_generation,
             disaggregation_mode=self.disaggregation_mode,
             model_config=self.model_config,

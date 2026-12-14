@@ -35,8 +35,11 @@ class ScheduleVerifyLensTopk:
         confidence: torch.Tensor,
         budget: int,
         cfg: DSparkScheduleConfig,
+        priority_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return schedule_verify_lens_topk(confidence=confidence, budget=budget, cfg=cfg)
+        return schedule_verify_lens_topk(
+            confidence=confidence, budget=budget, cfg=cfg, priority_rows=priority_rows
+        )
 
     @classmethod
     def triton(
@@ -45,6 +48,7 @@ class ScheduleVerifyLensTopk:
         confidence: torch.Tensor,
         budget: int,
         cfg: DSparkScheduleConfig,
+        priority_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if _is_npu:
             from sgl_kernel_npu.operators.sample import (
@@ -55,7 +59,18 @@ class ScheduleVerifyLensTopk:
                 confidence=confidence, budget=budget, cfg=cfg
             )
         return schedule_verify_lens_topk_triton(
-            confidence=confidence, budget=budget, cfg=cfg
+            confidence=confidence, budget=budget, cfg=cfg, priority_rows=priority_rows
+        )
+
+
+def _check_priority_rows(rows: torch.Tensor, confidence: torch.Tensor) -> None:
+    if (
+        rows.shape != confidence.shape[:1]
+        or rows.device != confidence.device
+        or rows.dtype != torch.bool
+    ):
+        raise ValueError(
+            "priority_rows must be a boolean on the confidence device for each request"
         )
 
 
@@ -68,9 +83,13 @@ def schedule_verify_lens_topk(
     confidence: torch.Tensor,
     budget: int,
     cfg: DSparkScheduleConfig,
+    priority_rows: torch.Tensor | None = None,
 ) -> torch.Tensor:
     return schedule_verify_lens_topk_from_survival(
-        survival_probs=compute_sort_survival(confidence), budget=budget, cfg=cfg
+        survival_probs=compute_sort_survival(confidence),
+        budget=budget,
+        cfg=cfg,
+        priority_rows=priority_rows,
     )
 
 
@@ -79,7 +98,10 @@ def schedule_verify_lens_topk_from_survival(
     survival_probs: torch.Tensor,
     budget: int,
     cfg: DSparkScheduleConfig,
+    priority_rows: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    if priority_rows is not None:
+        _check_priority_rows(priority_rows, survival_probs)
     num_requests, _gamma = survival_probs.shape
     max_len = cfg.resolved_max_verify_len()
     device = survival_probs.device
@@ -101,6 +123,11 @@ def schedule_verify_lens_topk_from_survival(
             )
             valid = candidate_window >= cfg.survival_eps
 
+            if priority_rows is not None:
+                protected = priority_rows[:, None] & (position_index < 2) & valid
+                candidate_window = candidate_window + protected.to(
+                    candidate_window.dtype
+                )
             flat_prob = candidate_window.reshape(-1).to(torch.float64)
             flat_request = request_index.reshape(-1)
             flat_position = position_index.reshape(-1)
@@ -149,9 +176,12 @@ def _schedule_topk_prep_kernel(
     confidence_ptr,
     survival_ptr,
     selected_extra_ptr,
+    priority_ptr,
+    survival_eps,
     gamma,
     cols,
     G_P2: tl.constexpr,
+    HAS_PRIORITY: tl.constexpr,
 ):
     row = tl.program_id(0)
     g = tl.arange(0, G_P2)
@@ -159,6 +189,9 @@ def _schedule_topk_prep_kernel(
         confidence_ptr + row.to(tl.int64) * gamma + g, mask=g < gamma, other=1.0
     ).to(tl.float32)
     surv = tl.cumprod(conf, axis=0)
+    if HAS_PRIORITY:
+        protected = tl.load(priority_ptr + row) & (g < 2) & (surv >= survival_eps)
+        surv += protected.to(tl.float32)
     tl.store(survival_ptr + row.to(tl.int64) * cols + g, surv, mask=g < cols)
     tl.store(selected_extra_ptr + row, 0)
 
@@ -227,7 +260,10 @@ def schedule_verify_lens_topk_triton(
     confidence: torch.Tensor,
     budget: int,
     cfg: DSparkScheduleConfig,
+    priority_rows: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    if priority_rows is not None:
+        _check_priority_rows(priority_rows, confidence)
     num_requests, gamma = confidence.shape
     max_len = cfg.resolved_max_verify_len()
     device = confidence.device
@@ -240,9 +276,12 @@ def schedule_verify_lens_topk_triton(
         confidence.contiguous(),
         survival,
         selected_extra,
+        priority_rows.contiguous() if priority_rows is not None else None,
+        cfg.survival_eps,
         gamma,
         cols,
         G_P2=triton.next_power_of_2(max(gamma, 1)),
+        HAS_PRIORITY=priority_rows is not None,
     )
     if budget > 0 and n > 0:
         if confidence.device.type == "npu":

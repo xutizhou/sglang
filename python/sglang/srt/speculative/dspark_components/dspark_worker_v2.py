@@ -547,6 +547,13 @@ class DSparkWorkerV2(BaseSpecWorker):
 
         self._forced_budget_frac: Optional[float] = None
         self._need_mamba_verify_commit = False
+        from sglang.srt.speculative.dspark_components.dspark_live_cost import (
+            create_live_block_cost,
+        )
+
+        self._live_block_cost = create_live_block_cost(
+            self._verify_planner, self.gamma, server_args
+        )
 
         self._observers = DsparkStepObservers(
             planner=self._verify_planner,
@@ -1034,6 +1041,9 @@ class DSparkWorkerV2(BaseSpecWorker):
 
         if batch.forward_mode.is_idle():
             self._observers.note_idle_decode_step()
+            dp_cost = self._live_block_cost
+            if dp_cost is not None and dp_cost.supports_attention_dp:
+                dp_cost.begin(0)
             if get_parallel().attn_dp_enabled:
                 if self._draft_is_moe:
                     self._proposer.run_idle_participation(batch)
@@ -1044,6 +1054,8 @@ class DSparkWorkerV2(BaseSpecWorker):
                 self._verify_executor.run_idle_participation(
                     batch=batch, idle_layout=self._idle_verify_ragged_layout(batch)
                 )
+            if dp_cost is not None and dp_cost.supports_attention_dp:
+                dp_cost.end(0)
             return self._decode_idle_result(on_publish=on_publish)
 
         batch.seq_lens.record_stream(
@@ -1054,6 +1066,15 @@ class DSparkWorkerV2(BaseSpecWorker):
         prefix_lens = batch.seq_lens
 
         self._observers.begin_step()
+        if self._live_block_cost is not None:
+            if self._live_block_cost.overlap:
+                self._live_block_cost.begin(bs)
+            elif batch.seq_lens_cpu is None:
+                raise RuntimeError(
+                    "Live cost calibration requires CPU sequence lengths"
+                )
+            else:
+                self._live_block_cost.begin(bs, int(batch.seq_lens_cpu.float().mean()))
 
         target_model = self.target_worker.model_runner.model
         anchor_ids = (
@@ -1136,6 +1157,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             prefix_lens=prefix_lens,
             req_pool_indices=batch.req_pool_indices,
         )
+        if self._live_block_cost is not None:
+            self._live_block_cost.prepare_layout(verify_token_budget, bs)
 
         layout = self._verify_planner.schedule_layout(
             req_pool_indices=batch.req_pool_indices,
@@ -1143,6 +1166,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             device=device,
             confidence=confidence,
             budget=verify_token_budget,
+            priority_rows=draft_input.verify_priority_rows,
             global_num_reqs=global_num_reqs,
             dp_tier_num_tokens=self._dp_verify_tier_num_tokens(batch),
         )
@@ -1404,6 +1428,8 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         if relay is not None:
             relay.published_bonus = next_draft_input.bonus_tokens
+        if self._live_block_cost is not None:
+            self._live_block_cost.end(verify_token_budget)
         return GenerationBatchResult(
             logits_output=logits_output,
             next_token_ids=accept.out_tokens.reshape(-1),
@@ -1611,7 +1637,20 @@ class DSparkWorkerV2(BaseSpecWorker):
             req_pool_indices=batch.req_pool_indices,
         )
 
+    def get_dp_cost_header_prepare(self):
+        if not self._hosts_draft:
+            return None
+        cost = self._live_block_cost
+        if cost is None or not cost.supports_attention_dp:
+            return None
+        if not cost.fuse_priced_steps and cost.min_batch_size <= 1:
+            # No nonempty group can take the low-load fallback.
+            return None
+        return cost.prepare_dp_cost_header
+
     def get_confidence_budget_prepare(self):
         if not self._hosts_draft:
             return None
+        if self._live_block_cost is not None and self._live_block_cost.overlap:
+            return self._live_block_cost.prepare_overlap
         return self._verify_planner.confidence_budget_prepare()

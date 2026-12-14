@@ -175,6 +175,7 @@ class MLPSyncBatchInfo:
     is_shutting_down: bool = False
     # This rank's listener drain state (see DPDrainColumn).
     drain_state: int = 0
+    spec_dp_cost_header: tuple[int, ...] = ()
 
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
@@ -204,6 +205,7 @@ class MLPSyncBatchInfo:
                 self.attention_pairs,
                 int(self.is_shutting_down),
                 self.drain_state,
+                *self.spec_dp_cost_header,
             ],
             device=device,
             dtype=dtype,
@@ -225,6 +227,7 @@ class MLPSyncBatchInfo:
                 0,  # attention_pairs
                 0,  # is_shutting_down
                 DRAIN_STATE_NO_LISTENER,  # drain_state
+                *((0,) * len(self.spec_dp_cost_header)),
             ],
             device=device,
             dtype=dtype,
@@ -596,6 +599,9 @@ def prepare_mlp_sync_batch_raw(
     sync_wait_carry: Optional[DPSyncWaitCarry] = None,
     shutdown_vote: Optional[DPShutdownVote] = None,
     drain_column: Optional[DPDrainColumn] = None,
+    prepare_spec_dp_cost_header: Optional[
+        Callable[[Optional[ScheduleBatch]], tuple[int, ...]]
+    ] = None,
 ):
     parallel = get_parallel()
     num_dp_ranks = parallel.num_dp_ranks
@@ -713,6 +719,12 @@ def prepare_mlp_sync_batch_raw(
         attention_pairs=_local_attention_pairs(local_batch),
         is_shutting_down=shutdown_vote is not None and shutdown_vote.local,
         drain_state=drain_column.local if drain_column is not None else 0,
+        spec_dp_cost_header=(
+            prepare_spec_dp_cost_header(local_batch)
+            if prepare_spec_dp_cost_header is not None
+            and not (use_world_group or skip_all_gather or dwdp)
+            else ()
+        ),
     )
 
     if num_dp_ranks == 1:
@@ -751,6 +763,13 @@ def prepare_mlp_sync_batch_raw(
             batch_to_gather = local_batch.inner_idle_batch = get_idle_batch()
 
     if batch_to_gather is not None:
+        # Reused ScheduleBatch objects may previously have taken a different path.
+        width = len(mlp_sync_info.spec_dp_cost_header)
+        batch_to_gather.spec_dp_cost_metadata = (
+            mlp_sync_info.tp0_info_cpu[:, -width:]
+            if width and need_idle_batch and not mlp_sync_info.is_extend_in_batch
+            else None
+        )
         _update_gather_batch(
             batch_to_gather,
             mlp_sync_info,
@@ -814,6 +833,9 @@ class SchedulerDPAttnAdapter:
     # iteration (see DPDrainColumn).
     get_drain_state: Callable[[], int] = lambda: 0
     on_drain_rows: Optional[Callable[[list[int]], None]] = None
+    prepare_spec_dp_cost_header: Optional[
+        Callable[[Optional[ScheduleBatch]], tuple[int, ...]]
+    ] = None
     # Set once a gather carried this rank's own shutdown vote.
     shutdown_vote_sent: DPShutdownVoteSent = field(
         default_factory=DPShutdownVoteSent, init=False
@@ -838,7 +860,7 @@ class SchedulerDPAttnAdapter:
         """The iteration produced no batch, so its gather waits have no step to land on."""
         self.sync_wait_carry.seconds = 0.0
 
-    def prepare_mlp_sync_batch(self, local_batch: ScheduleBatch):
+    def prepare_mlp_sync_batch(self, local_batch: ScheduleBatch, *, final_sync=False):
         draft_require_mlp_tp_gather = None
         if self.spec_algorithm.is_eagle() or self.spec_algorithm.is_standalone():
             draft_moe_a2a_backend = get_spec().speculative_moe_a2a_backend
@@ -863,6 +885,9 @@ class SchedulerDPAttnAdapter:
             sync_wait_carry=self.sync_wait_carry,
             shutdown_vote=shutdown_vote,
             drain_column=drain_column,
+            prepare_spec_dp_cost_header=(
+                self.prepare_spec_dp_cost_header if final_sync else None
+            ),
         )
         if drain_column.rows is not None and self.on_drain_rows is not None:
             self.on_drain_rows(drain_column.rows)
@@ -890,7 +915,7 @@ class SchedulerDPAttnAdapter:
             need_sync: If specified, overrides self.get_require_mlp_sync() for prepare_mlp_sync_batch decision
         """
         if need_sync if need_sync is not None else self.get_require_mlp_sync():
-            batch = self.prepare_mlp_sync_batch(batch)
+            batch = self.prepare_mlp_sync_batch(batch, final_sync=need_sync is True)
         return batch
 
     def maybe_convert_decode_to_extend(

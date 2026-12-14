@@ -59,6 +59,9 @@ class DFlashDraftInputV2(SpecInput):
     future_indices: Optional[torch.Tensor] = None
 
     verify_token_budget: Optional[int] = None
+    verify_priority_rows: Optional[torch.Tensor] = (
+        None  # CPU, in the current decode batch order
+    )
 
     def __post_init__(self):
         super().__init__(spec_input_type=SpecInputType.DFLASH_DRAFT)

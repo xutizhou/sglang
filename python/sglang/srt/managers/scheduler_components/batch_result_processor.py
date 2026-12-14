@@ -186,6 +186,7 @@ class SchedulerBatchResultProcessor:
     # staging.
     prefill_launched_reqs: ReqList
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
+    track_spec_cap_hits: bool = False
 
     def process_batch_result_prebuilt(self, batch: ScheduleBatch):
         assert self.disaggregation_mode == DisaggregationMode.DECODE
@@ -1034,6 +1035,11 @@ class SchedulerBatchResultProcessor:
                 if cap_lens is not None:
                     req.spec_num_cap_tokens += cap_lens[i]
                     req.update_spec_cap_lens_histogram(cap_lens[i])
+                if self.track_spec_cap_hits:
+                    # Dense/eager fallback verifies the full width and retires
+                    # one position in the rolling window just like compact verify.
+                    cap = cap_lens[i] if cap_lens is not None else stride
+                    req.update_spec_cap_hit(cap, num_accept_tokens, stride)
 
             predict_tokens.append(accept_tokens)
 
