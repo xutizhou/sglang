@@ -151,7 +151,12 @@ def test_current_batch_refresh_includes_idle_rank_and_commits_before_routing(emp
     )
 
     def solve(request):
-        assert request.policy.metadata == {"rank": 0, "num_nvl_ranks": 2}
+        # One node leaves the domain unset: EvenMoE before #39 fills in the
+        # whole group (ep_size // nnodes = 2), after #39 it stays unset.
+        assert request.policy.metadata in (
+            {"rank": 0},
+            {"rank": 0, "num_nvl_ranks": 2},
+        )
         torch.testing.assert_close(
             request.stats.logical_count[:, 0],
             torch.tensor([[0, 0] if empty else [2, 1], [4, 2]], dtype=torch.int32),
@@ -534,6 +539,148 @@ def test_per_layer_refresh_replaces_the_periodic_rebalance(per_layer):
         assert runner.eplb_manager is manager_cls.return_value
         assert runner.layer_placement_refresher is None
         assert refresh is None
+
+
+def nvl_kwargs(
+    ep_size, nnodes, algorithm="ultraep", override=None, mnnvl=False, placement=None
+):
+    """ultraep_placement_kwargs() for a topology, as the placement paths call it.
+
+    ``algorithm`` is the balancer's default L1 placement policy."""
+    from sglang.srt.environ import envs
+    from sglang.srt.eplb.moe_load_balancer_glue import ultraep_placement_kwargs
+
+    context = get_context()
+    if override is None:
+        envs.SGLANG_EVENMOE_NUM_NVL_RANKS.clear()
+    env = envs.SGLANG_EVENMOE_NUM_NVL_RANKS.override(override)
+    with (
+        context.parallel.override(ep_size=ep_size, nnodes=nnodes),
+        patch("sglang.srt.utils.device.is_mnnvl_fabric_device", return_value=mnnvl),
+        env,
+    ):
+        return ultraep_placement_kwargs(
+            SimpleNamespace(
+                placement_policy=algorithm if placement is None else placement
+            )
+        )
+
+
+def test_ultraep_nvl_domain_single_node_leaves_the_whole_group():
+    assert nvl_kwargs(ep_size=8, nnodes=1) == {}
+    # A single-node fabric device is still one node.
+    assert nvl_kwargs(ep_size=8, nnodes=1, mnnvl=True) == {}
+
+
+def test_ultraep_nvl_domain_multi_node_hgx_is_the_gpus_per_host():
+    assert nvl_kwargs(ep_size=16, nnodes=2) == {"num_nvl_ranks": 8}
+    assert nvl_kwargs(ep_size=64, nnodes=8) == {"num_nvl_ranks": 8}
+
+
+def test_ultraep_nvl_domain_nvl72_or_override():
+    # NVL72: every tray shares one NVLink domain, so leave it unset.
+    assert nvl_kwargs(ep_size=16, nnodes=4, mnnvl=True) == {}
+    # An override wins over the topology, on HGX and on NVL72.
+    assert nvl_kwargs(ep_size=16, nnodes=2, override=4) == {"num_nvl_ranks": 4}
+    assert nvl_kwargs(ep_size=16, nnodes=4, mnnvl=True, override=8) == {
+        "num_nvl_ranks": 8
+    }
+
+
+def test_ultraep_nvl_domain_ep128_needs_the_override():
+    # Whole-group domains: one node, or an NVL72 clique across trays.
+    for nnodes, mnnvl in [(1, False), (32, True)]:
+        with pytest.raises(ValueError, match="SGLANG_EVENMOE_NUM_NVL_RANKS"):
+            nvl_kwargs(ep_size=128, nnodes=nnodes, mnnvl=mnnvl)
+    assert nvl_kwargs(ep_size=128, nnodes=16, override=64) == {"num_nvl_ranks": 64}
+    # Multi-node HGX with 8 GPUs per host already splits EP128 into domains of 8.
+    assert nvl_kwargs(ep_size=128, nnodes=16) == {"num_nvl_ranks": 8}
+    assert nvl_kwargs(ep_size=128, nnodes=1, override=64) == {"num_nvl_ranks": 64}
+
+
+@pytest.mark.parametrize("override", [3, 0, -8, 128])
+def test_ultraep_nvl_domain_rejects_an_invalid_override(override):
+    with pytest.raises(ValueError, match="SGLANG_EVENMOE_NUM_NVL_RANKS"):
+        nvl_kwargs(ep_size=16, nnodes=2, override=override)
+
+
+def test_ultraep_nvl_domain_rejects_hosts_that_do_not_split_the_group():
+    with pytest.raises(ValueError, match="SGLANG_EVENMOE_NUM_NVL_RANKS"):
+        nvl_kwargs(ep_size=12, nnodes=8)
+
+
+@pytest.mark.parametrize("algorithm", ["lplb", "lplb+waterfill", "static"])
+def test_non_ultraep_placement_never_gets_the_nvl_domain(algorithm):
+    # Even where UltraEP would pass a domain, raise, or take an override.
+    assert nvl_kwargs(ep_size=16, nnodes=2, algorithm=algorithm) == {}
+    assert nvl_kwargs(ep_size=128, nnodes=16, algorithm=algorithm) == {}
+    assert nvl_kwargs(ep_size=16, nnodes=2, algorithm=algorithm, override=3) == {}
+
+
+def test_unset_placement_policy_never_gets_the_nvl_domain():
+    assert nvl_kwargs(ep_size=16, nnodes=2, placement="none") == {}
+    from sglang.srt.eplb.moe_load_balancer_glue import ultraep_placement_kwargs
+
+    assert ultraep_placement_kwargs(Mock()) == {}
+
+
+def test_both_placement_paths_pass_the_ultraep_nvl_domain():
+    """The initial placement and the per-layer refresh both forward the domain."""
+    from sglang.srt.eplb.layer_refresh import LayerPlacementRefresher
+
+    seen = []
+
+    def capture(*args, **kwargs):
+        seen.append(kwargs.get("num_nvl_ranks", "absent"))
+        raise _StopPlacement
+
+    context = get_context()
+    common = dict(
+        ep_size=16,
+        num_physical_experts=16,
+        model_config_for_expert_location=SimpleNamespace(num_groups=1),
+    )
+    with (
+        context.override_server_args(
+            device="cpu", moe_load_balancer_algorithm="ultraep"
+        ),
+        context.parallel.override(ep_size=16, nnodes=2),
+        patch.object(ExpertLocationMetadata, "_init_common", return_value=common),
+        patch("evenmoe.adapters.sglang.to_placement_request", side_effect=capture),
+        patch("sglang.srt.utils.device.is_mnnvl_fabric_device", return_value=False),
+    ):
+        with pytest.raises(_StopPlacement):
+            ExpertLocationMetadata.init_by_eplb(
+                object(),
+                torch.ones(1, 4),
+                moe_load_balancer=Mock(placement_policy="ultraep"),
+            )
+
+        refresher = LayerPlacementRefresher(
+            moe_load_balancer=Mock(placement_policy="ultraep"),
+            get_model=None,
+            get_expert_location_updater=None,
+            refresh_interval=1,
+        )
+        live = SimpleNamespace(num_logical_experts=4)
+        with (
+            patch(
+                "sglang.srt.eplb.layer_refresh.get_global_expert_location_metadata",
+                return_value=live,
+            ),
+            patch(
+                "evenmoe.adapters.sglang.count_logical_experts",
+                return_value=torch.ones(4, dtype=torch.int32),
+            ),
+            patch.object(refresher, "_should_refresh_layer", return_value=True),
+        ):
+            with pytest.raises(_StopPlacement):
+                refresher.refresh_layer(0, torch.zeros(1, 2, dtype=torch.int32))
+    assert seen == [8, 8]
+
+
+class _StopPlacement(Exception):
+    pass
 
 
 if __name__ == "__main__":

@@ -20,6 +20,7 @@ from sglang.srt.eplb.expert_location import (
     ExpertLocationMetadata,
     get_global_expert_location_metadata,
 )
+from sglang.srt.eplb.moe_load_balancer_glue import ultraep_placement_kwargs
 from sglang.srt.runtime_context import get_context, get_parallel
 
 # A refresh only counts batches with at least this many global tokens: smaller
@@ -76,7 +77,11 @@ class LayerPlacementRefresher:
         )
         # EvenMoE gathers every rank's counts over the EP group and plans the layer.
         plan = self._moe_load_balancer.plan_layer_placement(
-            to_placement_request(context=get_context()), local_count
+            to_placement_request(
+                context=get_context(),
+                **ultraep_placement_kwargs(self._moe_load_balancer),
+            ),
+            local_count,
         )
         maps = to_sglang_maps(plan, layer_id=layer_id)
         layer_metadata = ExpertLocationMetadata._init_raw(

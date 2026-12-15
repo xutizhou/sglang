@@ -1935,6 +1935,11 @@ SGLang supports various environment variables that can be used to configure its 
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Log metrics from the expert-location updater.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EVENMOE_NUM_NVL_RANKS</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Number of EP ranks that share one NVLink domain for EvenMoE UltraEP placement. When unset, SGLang leaves it to EvenMoE (the whole EP group) on a single node or an NVL72 clique, and uses the GPUs per host on multi-node HGX. Set it when the EP group has more than 72 ranks, since UltraEP solves at most 72 ranks per domain. It must evenly divide the EP group.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Not set</td>
+    </tr>
   </tbody>
 </table>
 

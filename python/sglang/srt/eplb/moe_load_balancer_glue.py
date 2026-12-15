@@ -14,13 +14,14 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.eplb.moe_routing_ledger import mark_routed
 from sglang.srt.model_executor.forward_context import (
     get_forward_context,
     has_forward_context,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_context, get_exec
+from sglang.srt.runtime_context import get_context, get_exec, get_parallel
 
 _FORWARD_MODE_TO_STAGE = {
     ForwardMode.EXTEND: "prefill",
@@ -183,3 +184,66 @@ def resolve_pipeline_a2a_backend(pipeline, moe_a2a_backend: str) -> str:
     from evenmoe.adapters.sglang import resolve_sglang_a2a_backend
 
     return resolve_sglang_a2a_backend(pipeline.capabilities, moe_a2a_backend)
+
+
+# UltraEP's kernel solves at most this many EP ranks per NVLink domain.
+_MAX_GPUS_PER_NVL = 72
+
+
+def ultraep_placement_kwargs(moe_load_balancer) -> dict:
+    """``num_nvl_ranks`` for an EvenMoE placement request, when UltraEP needs it.
+
+    UltraEP solves placement once per NVLink domain. Left unset, EvenMoE treats
+    the whole EP group as one domain, which fits a single node and an NVL72
+    clique. On multi-node HGX the domain is one host, so pass the GPUs per host.
+    ``SGLANG_EVENMOE_NUM_NVL_RANKS`` overrides the choice. Only UltraEP reads
+    the value, so other placement policies get no keyword.
+    """
+    # The balancer's default L1 is the policy to_placement_request names.
+    if getattr(moe_load_balancer, "placement_policy", None) != "ultraep":
+        return {}
+
+    parallel = get_parallel()
+    ep_size, nnodes = parallel.ep_size, parallel.nnodes
+    override = envs.SGLANG_EVENMOE_NUM_NVL_RANKS.get()
+    if override is not None:
+        num_nvl_ranks = override
+    elif nnodes <= 1:
+        num_nvl_ranks = None
+    else:
+        from sglang.srt.utils.device import is_mnnvl_fabric_device
+
+        if is_mnnvl_fabric_device():
+            # GB200/GB300 NVL72: every tray in the rack shares one NVLink domain.
+            num_nvl_ranks = None
+        elif ep_size % nnodes != 0:
+            raise ValueError(
+                f"UltraEP needs the EP group evenly spread across nodes to use "
+                f"the GPUs per host as its NVLink domain (ep_size={ep_size}, "
+                f"nnodes={nnodes}); set SGLANG_EVENMOE_NUM_NVL_RANKS to the "
+                f"NVLink domain size."
+            )
+        else:
+            num_nvl_ranks = ep_size // nnodes
+
+    if num_nvl_ranks is None:
+        if ep_size > _MAX_GPUS_PER_NVL:
+            raise ValueError(
+                f"UltraEP solves at most {_MAX_GPUS_PER_NVL} EP ranks per NVLink "
+                f"domain, but the EP group has {ep_size} ranks and would be "
+                f"solved as one domain; set SGLANG_EVENMOE_NUM_NVL_RANKS to the "
+                f"NVLink domain size."
+            )
+        return {}
+    if (
+        num_nvl_ranks <= 0
+        or num_nvl_ranks > _MAX_GPUS_PER_NVL
+        or ep_size % num_nvl_ranks != 0
+    ):
+        raise ValueError(
+            f"UltraEP needs num_nvl_ranks to be between 1 and "
+            f"{_MAX_GPUS_PER_NVL} and to evenly divide the EP group (got "
+            f"ep_size={ep_size}, num_nvl_ranks={num_nvl_ranks}); set "
+            f"SGLANG_EVENMOE_NUM_NVL_RANKS to a valid NVLink domain size."
+        )
+    return {"num_nvl_ranks": num_nvl_ranks}

@@ -1624,6 +1624,10 @@ class Envs:
     SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE = EnvInt(32)
     # Reshuffle experts in the elastic scale finalizer, not the next EPLB tick.
     SGLANG_ENABLE_ELASTIC_SCALE_REBALANCE = EnvBool(True)
+    # EvenMoE UltraEP: EP ranks per NVLink domain. Unset lets SGLang pick: the
+    # whole EP group on one node or an NVL72 clique, the GPUs per host on
+    # multi-node HGX.
+    SGLANG_EVENMOE_NUM_NVL_RANKS = EnvInt(None)
 
     # ===================================================================
     # DeepGEMM
