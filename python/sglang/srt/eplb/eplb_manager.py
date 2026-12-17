@@ -128,8 +128,9 @@ class EPLBManager:
         logger.info("[EPLBManager] rebalance start")
 
         enable_timing = self._rebalance_layers_per_chunk is None
+        plan_on_host = self._moe_load_balancer is not None and elastic_state is None
 
-        if enable_timing:
+        if enable_timing and not plan_on_host:
             torch.get_device_module().synchronize()
             time_start = time.time()
 
@@ -145,17 +146,60 @@ class EPLBManager:
         if not self._check_rebalance_needed(average_utilization_rate_over_window):
             return
 
+        if (
+            plan_on_host
+            and isinstance(logical_count, torch.Tensor)
+            and logical_count.is_cuda
+        ):
+            # Overlap the copy with one forward, then wait only for the count buffer.
+            host_count = torch.empty(
+                logical_count.shape,
+                dtype=logical_count.dtype,
+                device="cpu",
+                pin_memory=True,
+            )
+            host_count.copy_(logical_count, non_blocking=True)
+            copied = torch.cuda.Event()
+            copied.record()
+            yield
+            copied.synchronize()
+            logical_count = host_count
+        if enable_timing and plan_on_host:
+            time_start = time.time()
+
         expert_location_metadata = self._compute_expert_location_metadata(
             logical_count,
             broadcast_over_world=is_post_scale_rebalance,
+            counts_on_host=plan_on_host,
         )
+        live = get_global_expert_location_metadata() if plan_on_host else None
+        if live is not None and expert_location_metadata is live:
+            logger.info("[EPLBManager] rebalance end: placement unchanged")
+            return
+
+        update_layer_ids_chunks = self._compute_update_layer_ids_chunks()
+        if live is not None:
+            previous = live.physical_to_logical_map_cpu
+            planned = expert_location_metadata.physical_to_logical_map_cpu
+            changed = (previous != planned).any(dim=1).tolist()
+            # Routing state can change even when the layer keeps all of its slots.
+            routing = expert_location_metadata.mlb_routing_metadata
+            update_layer_ids_chunks = [
+                [i for i in chunk if changed[i] or i in routing]
+                for chunk in update_layer_ids_chunks
+            ]
+            update_layer_ids_chunks = [
+                chunk for chunk in update_layer_ids_chunks if chunk
+            ]
+            if not update_layer_ids_chunks:
+                logger.info("[EPLBManager] rebalance end: placement unchanged")
+                return
 
         from sglang.srt.elastic_ep.elastic_ep import (
             cohort_vote_via_store,
             live_cohort_size,
         )
 
-        update_layer_ids_chunks = self._compute_update_layer_ids_chunks()
         all_update_layer_ids = [
             layer_id for chunk in update_layer_ids_chunks for layer_id in chunk
         ]
@@ -367,13 +411,14 @@ class EPLBManager:
         return p2l.contiguous()
 
     def _compute_expert_location_metadata(
-        self, logical_count, *, broadcast_over_world: bool
+        self, logical_count, *, broadcast_over_world: bool, counts_on_host: bool = False
     ) -> ExpertLocationMetadata:
         if not broadcast_over_world:
             return ExpertLocationMetadata.init_by_eplb(
                 self._model_config,
                 logical_count,
                 moe_load_balancer=self._moe_load_balancer,
+                counts_on_host=counts_on_host,
             )
 
         current_metadata = get_global_expert_location_metadata()

@@ -19,6 +19,55 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
+def _placements(changed_layers):
+    """Committed and planned metadata over 4 layers; the plan moves ``changed_layers``."""
+    import torch
+
+    committed = torch.tensor([[0, 1, 0, 1]] * 4)
+    planned = committed.clone()
+    for layer in changed_layers:
+        planned[layer] = torch.tensor([1, 0, 1, 0])
+    return (
+        SimpleNamespace(physical_to_logical_map_cpu=committed),
+        SimpleNamespace(physical_to_logical_map_cpu=planned, mlb_routing_metadata={}),
+    )
+
+
+def _rebalance_manager(changed_layers, logical_count, layers_per_chunk=1000):
+    """A Mock EPLBManager whose plan moves ``changed_layers``, and its recorder."""
+    order = []
+    updater = Mock()
+    updater.update.side_effect = lambda *a, **kw: (
+        order.append(("move", kw["update_layer_ids"])) or {}
+    )
+    manager = Mock(
+        _rebalance_disabled_reason=None,
+        _rebalance_layers_per_chunk=layers_per_chunk,
+        _moe_load_balancer=Mock(),
+    )
+    for name in (
+        "_compute_update_layer_ids_chunks",
+        "_update_chunk",
+        "_placement_committed_hook",
+    ):
+        setattr(manager, name, getattr(EPLBManager, name).__get__(manager))
+    manager._check_rebalance_needed.return_value = True
+    manager._get_expert_location_updater.return_value = updater
+    manager._get_model.return_value.routed_experts_weights_of_layer = dict.fromkeys(
+        range(4), 0
+    )
+    live, planned = _placements(changed_layers)
+    manager._compute_expert_location_metadata.return_value = (
+        planned if changed_layers else live
+    )
+    recorder = Mock()
+    recorder.dump_record.return_value = {
+        "logical_count": logical_count,
+        "average_utilization_rate_over_window": 0.5,
+    }
+    return manager, recorder, live, order
+
+
 class TestEvenMoERuntimeContext(unittest.TestCase):
     @unittest.skipUnless(
         importlib.util.find_spec("evenmoe"),
@@ -303,36 +352,27 @@ class TestEvenMoERuntimeContext(unittest.TestCase):
         "evenmoe is not installed",
     )
     def test_rebalance_commits_each_chunk_to_the_same_load_balancer(self):
-        order = []
-        mlb = Mock()
-        updater = Mock()
-        updater.update.side_effect = lambda *a, **kw: (
-            order.append(("move", kw["update_layer_ids"])) or {}
+        manager, recorder, live, order = _rebalance_manager([2, 3], object(), 1)
+        mlb = manager._moe_load_balancer
+        commit = self._run_rebalance(manager, recorder, live, order)
+        self.assertEqual(
+            order, [("move", [2]), ("commit", [2]), ("move", [3]), ("commit", [3])]
         )
-        manager = Mock(
-            _rebalance_disabled_reason=None,
-            _rebalance_layers_per_chunk=1,
-            _moe_load_balancer=mlb,
-            _ps=SimpleNamespace(tp_rank=0),
-        )
-        manager._compute_update_layer_ids_chunks.return_value = [[2], [3]]
-        manager._check_rebalance_needed.return_value = True
-        manager._get_expert_location_updater.return_value = updater
-        # Run the real chunk path so it reaches update_expert_location_with_recovery.
-        for name in ("_update_chunk", "_placement_committed_hook"):
-            setattr(manager, name, getattr(EPLBManager, name).__get__(manager))
-        recorder = Mock()
-        recorder.dump_record.return_value = {
-            "logical_count": object(),
-            "average_utilization_rate_over_window": 0.5,
-        }
+        self.assertTrue(all(call.args[0] is mlb for call in commit.call_args_list))
+
+    def _run_rebalance(
+        self, manager, recorder, live, order, *, step=None, elastic_state=None
+    ):
         module = "sglang.srt.eplb.eplb_manager"
         with (
             patch(
                 "evenmoe.adapters.sglang.commit_placement",
                 side_effect=lambda core, context, ids: order.append(("commit", ids)),
             ) as commit,
-            patch(f"{module}.ElasticEPStateManager.instance", return_value=None),
+            patch(f"{module}.get_global_expert_location_metadata", return_value=live),
+            patch(
+                f"{module}.ElasticEPStateManager.instance", return_value=elastic_state
+            ),
             patch(
                 f"{module}.get_global_expert_distribution_recorder",
                 return_value=recorder,
@@ -348,11 +388,155 @@ class TestEvenMoERuntimeContext(unittest.TestCase):
                 ),
             ),
         ):
-            list(EPLBManager.rebalance(manager))
-        self.assertEqual(
-            order, [("move", [2]), ("commit", [2]), ("move", [3]), ("commit", [3])]
+            generator = EPLBManager.rebalance(manager)
+            if step is not None:
+                step(generator)
+            list(generator)
+        return commit
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("evenmoe"),
+        "evenmoe is not installed",
+    )
+    def test_rebalance_moves_and_commits_only_changed_layers(self):
+        manager, recorder, live, order = _rebalance_manager([3], object())
+        self._run_rebalance(manager, recorder, live, order)
+        self.assertEqual(order, [("move", [3]), ("commit", [3])])
+
+        # A plan that keeps every layer moves and commits nothing.
+        manager, recorder, live, order = _rebalance_manager([], object())
+        self._run_rebalance(manager, recorder, live, order)
+        self.assertEqual(order, [])
+        manager._get_model.assert_not_called()
+        manager._get_expert_location_updater.return_value.update.assert_not_called()
+
+        # A layer can need new routing state even if its slots did not move.
+        manager, recorder, live, order = _rebalance_manager([3], object())
+        manager._compute_expert_location_metadata.return_value.mlb_routing_metadata = {
+            1: {"rank_quota_prefix": object()}
+        }
+        self._run_rebalance(manager, recorder, live, order)
+        self.assertEqual(order, [("move", [1, 3]), ("commit", [1, 3])])
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("evenmoe"),
+        "evenmoe is not installed",
+    )
+    def test_native_and_elastic_rebalance_keep_all_layers(self):
+        for elastic in (None, SimpleNamespace(has_scaled=False)):
+            with self.subTest(elastic=elastic):
+                manager, recorder, live, order = _rebalance_manager([3], object())
+                if elastic is None:
+                    manager._moe_load_balancer = None
+                self._run_rebalance(
+                    manager, recorder, live, order, elastic_state=elastic
+                )
+                self.assertEqual(order[0], ("move", [0, 1, 2, 3]))
+                self.assertFalse(
+                    manager._compute_expert_location_metadata.call_args.kwargs[
+                        "counts_on_host"
+                    ]
+                )
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("evenmoe"),
+        "evenmoe is not installed",
+    )
+    def test_rebalance_plans_from_host_counts_one_forward_pass_later(self):
+        import torch
+
+        counts = Mock(spec=torch.Tensor, is_cuda=True, shape=(1, 4, 2))
+        counts.dtype = torch.int32
+        # layers_per_chunk=None turns on SGLang's rebalance timing
+        manager, recorder, live, order = _rebalance_manager([], counts, None)
+        host, event, device = Mock(), Mock(), Mock()
+
+        def step(generator):
+            next(generator)  # the dump and the copy happen; planning waits a pass
+            manager._compute_expert_location_metadata.assert_not_called()
+            host.copy_.assert_called_once_with(counts, non_blocking=True)
+            event.record.assert_called_once_with()
+            event.synchronize.assert_not_called()
+
+        with (
+            patch("torch.empty", return_value=host) as empty,
+            patch("torch.cuda.Event", return_value=event),
+            patch("torch.get_device_module", return_value=device),
+        ):
+            self._run_rebalance(manager, recorder, live, order, step=step)
+        self.assertTrue(empty.call_args.kwargs["pin_memory"])
+        event.synchronize.assert_called_once_with()
+        manager._compute_expert_location_metadata.assert_called_once_with(
+            host, broadcast_over_world=False, counts_on_host=True
         )
-        self.assertTrue(all(call.args[0] is mlb for call in commit.call_args_list))
+        device.synchronize.assert_not_called()  # no timing sync before the dump
+        self.assertEqual(order, [])
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("evenmoe"),
+        "evenmoe is not installed",
+    )
+    def test_init_by_eplb_reuses_committed_metadata_when_nothing_moves(self):
+        import torch
+        from evenmoe import MoELoadBalancer
+
+        module = "sglang.srt.eplb.expert_location"
+        mapping = torch.tensor([[0, 1, 0, 1]])
+        live = SimpleNamespace(physical_to_logical_map_cpu=mapping.clone())
+        layout = dict(
+            ep_size=2,
+            num_physical_experts=4,
+            physical_capacity=4,
+            model_config_for_expert_location=SimpleNamespace(num_groups=1),
+        )
+
+        def init(plan_map, counts_on_host, routing_metadata=None):
+            maps = SimpleNamespace(
+                physical_to_logical_map=plan_map,
+                logical_to_all_physical_map=plan_map,
+                routing_metadata=routing_metadata or {},
+            )
+            with (
+                patch(
+                    f"{module}.get_device", return_value=SimpleNamespace(device="cpu")
+                ),
+                patch("sglang.srt.runtime_context.get_context", return_value=object()),
+                patch.object(
+                    ExpertLocationMetadata, "_init_common", return_value=layout
+                ),
+                patch.object(ExpertLocationMetadata, "_init_raw") as initialize,
+                patch(
+                    "sglang.srt.elastic_ep.elastic_ep.ElasticEPStateManager.instance",
+                    return_value=None,
+                ),
+                patch(
+                    f"{module}.get_global_expert_location_metadata", return_value=live
+                ),
+                patch("evenmoe.adapters.sglang.to_placement_request"),
+                patch("evenmoe.adapters.sglang.to_sglang_maps", return_value=maps),
+            ):
+                result = ExpertLocationMetadata.init_by_eplb(
+                    object(),
+                    torch.tensor([[[10, 20]]]),
+                    use_flat_topology=True,
+                    moe_load_balancer=Mock(spec=MoELoadBalancer),
+                    counts_on_host=counts_on_host,
+                )
+            return result, initialize
+
+        result, initialize = init(mapping, counts_on_host=True)
+        self.assertIs(result, live)
+        initialize.assert_not_called()
+        result, initialize = init(
+            mapping,
+            counts_on_host=True,
+            routing_metadata={0: {"rank_quota_prefix": object()}},
+        )
+        self.assertIs(result, initialize.return_value)
+        # A plan that moves something, or one planned from device counts, is built.
+        for plan_map, on_host in ((mapping.flip(-1), True), (mapping, False)):
+            result, initialize = init(plan_map, counts_on_host=on_host)
+            self.assertIs(result, initialize.return_value)
 
     @unittest.skipUnless(
         importlib.util.find_spec("evenmoe"),
