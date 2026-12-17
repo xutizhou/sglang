@@ -250,12 +250,16 @@ class ExpertLocationMetadata:
             )
 
             from sglang.srt.elastic_ep.elastic_ep import ElasticEPStateManager
+            from sglang.srt.eplb.moe_load_balancer_glue import (
+                ultraep_placement_kwargs,
+            )
             from sglang.srt.runtime_context import get_context
 
             elastic_state = ElasticEPStateManager.instance()
             request = to_placement_request(
                 logical_count,
                 context=get_context(),
+                **ultraep_placement_kwargs(moe_load_balancer),
                 num_nodes=1 if use_flat_topology else None,
                 # The mask can reserve space for future ranks. Before Elastic EP
                 # initializes, all ranks in this placement are healthy.
