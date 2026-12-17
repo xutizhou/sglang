@@ -611,7 +611,12 @@ def test_per_layer_refresh_replaces_the_periodic_rebalance(per_layer):
 
 
 def nvl_kwargs(
-    ep_size, nnodes, algorithm="ultraep", override=None, mnnvl=False, placement=None
+    ep_size,
+    nnodes,
+    algorithm="ultraep",
+    override=None,
+    one_clique=False,
+    placement=None,
 ):
     """ultraep_placement_kwargs() for a topology, as the placement paths call it.
 
@@ -625,7 +630,10 @@ def nvl_kwargs(
     env = envs.SGLANG_EVENMOE_NUM_NVL_RANKS.override(override)
     with (
         context.parallel.override(ep_size=ep_size, nnodes=nnodes),
-        patch("sglang.srt.utils.device.is_mnnvl_fabric_device", return_value=mnnvl),
+        patch(
+            "sglang.srt.eplb.moe_load_balancer_glue._moe_ep_group_is_one_nvlink_clique",
+            return_value=one_clique,
+        ),
         env,
     ):
         return ultraep_placement_kwargs(
@@ -637,8 +645,8 @@ def nvl_kwargs(
 
 def test_ultraep_nvl_domain_single_node_leaves_the_whole_group():
     assert nvl_kwargs(ep_size=8, nnodes=1) == {}
-    # A single-node fabric device is still one node.
-    assert nvl_kwargs(ep_size=8, nnodes=1, mnnvl=True) == {}
+    # A single node is one domain whatever its fabric.
+    assert nvl_kwargs(ep_size=8, nnodes=1, one_clique=True) == {}
 
 
 def test_ultraep_nvl_domain_multi_node_hgx_is_the_gpus_per_host():
@@ -648,19 +656,46 @@ def test_ultraep_nvl_domain_multi_node_hgx_is_the_gpus_per_host():
 
 def test_ultraep_nvl_domain_nvl72_or_override():
     # NVL72: every tray shares one NVLink domain, so leave it unset.
-    assert nvl_kwargs(ep_size=16, nnodes=4, mnnvl=True) == {}
+    assert nvl_kwargs(ep_size=16, nnodes=4, one_clique=True) == {}
     # An override wins over the topology, on HGX and on NVL72.
     assert nvl_kwargs(ep_size=16, nnodes=2, override=4) == {"num_nvl_ranks": 4}
-    assert nvl_kwargs(ep_size=16, nnodes=4, mnnvl=True, override=8) == {
+    assert nvl_kwargs(ep_size=16, nnodes=4, one_clique=True, override=8) == {
         "num_nvl_ranks": 8
     }
 
 
+def test_ultraep_nvl_domain_clique_check_runs_once():
+    from sglang.srt.eplb import moe_load_balancer_glue as glue
+
+    group = SimpleNamespace(cpu_group=object())
+    glue._moe_ep_group_is_one_nvlink_clique.cache_clear()
+    try:
+        with (
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.cuda.current_device", return_value=3),
+            patch(
+                "sglang.srt.distributed.parallel_state.get_moe_ep_group",
+                return_value=group,
+            ),
+            patch(
+                "sglang.srt.distributed.device_communicators."
+                "custom_all_reduce_utils.is_one_nvlink_clique",
+                return_value=True,
+            ) as clique,
+        ):
+            assert glue._moe_ep_group_is_one_nvlink_clique()
+            assert glue._moe_ep_group_is_one_nvlink_clique()
+        # A collective: later placement requests must not run it again.
+        clique.assert_called_once_with(group.cpu_group, torch.device("cuda", 3))
+    finally:
+        glue._moe_ep_group_is_one_nvlink_clique.cache_clear()
+
+
 def test_ultraep_nvl_domain_ep128_needs_the_override():
     # Whole-group domains: one node, or an NVL72 clique across trays.
-    for nnodes, mnnvl in [(1, False), (32, True)]:
+    for nnodes, one_clique in [(1, False), (32, True)]:
         with pytest.raises(ValueError, match="SGLANG_EVENMOE_NUM_NVL_RANKS"):
-            nvl_kwargs(ep_size=128, nnodes=nnodes, mnnvl=mnnvl)
+            nvl_kwargs(ep_size=128, nnodes=nnodes, one_clique=one_clique)
     assert nvl_kwargs(ep_size=128, nnodes=16, override=64) == {"num_nvl_ranks": 64}
     # Multi-node HGX with 8 GPUs per host already splits EP128 into domains of 8.
     assert nvl_kwargs(ep_size=128, nnodes=16) == {"num_nvl_ranks": 8}
@@ -716,7 +751,10 @@ def test_both_placement_paths_pass_the_ultraep_nvl_domain():
         context.parallel.override(ep_size=16, nnodes=2),
         patch.object(ExpertLocationMetadata, "_init_common", return_value=common),
         patch("evenmoe.adapters.sglang.to_placement_request", side_effect=capture),
-        patch("sglang.srt.utils.device.is_mnnvl_fabric_device", return_value=False),
+        patch(
+            "sglang.srt.eplb.moe_load_balancer_glue._moe_ep_group_is_one_nvlink_clique",
+            return_value=False,
+        ),
     ):
         with pytest.raises(_StopPlacement):
             ExpertLocationMetadata.init_by_eplb(

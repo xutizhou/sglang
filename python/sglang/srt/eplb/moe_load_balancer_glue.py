@@ -10,6 +10,7 @@ between the two. Everything here is a no-op unless
 
 from __future__ import annotations
 
+import functools
 from typing import Optional
 
 import torch
@@ -180,14 +181,43 @@ def resolve_pipeline_a2a_backend(pipeline, moe_a2a_backend: str) -> str:
 _MAX_GPUS_PER_NVL = 72
 
 
+@functools.cache
+def _moe_ep_group_is_one_nvlink_clique() -> bool:
+    """Whether every MoE EP rank sits in one NVLink clique.
+
+    Checks the GPUs that actually form the EP group rather than this node's
+    fabric support, so an MNNVL-capable job spread over several racks, or a
+    rack with fabric capable GPUs that are not joined into one clique, still
+    gets per-host domains. Collective over the EP group's CPU group; cached, so
+    it runs once per process.
+    """
+    if not torch.cuda.is_available():
+        return False
+    from sglang.srt.distributed.device_communicators.custom_all_reduce_utils import (
+        is_one_nvlink_clique,
+    )
+    from sglang.srt.distributed.parallel_state import get_moe_ep_group
+
+    return is_one_nvlink_clique(
+        get_moe_ep_group().cpu_group,
+        torch.device("cuda", torch.cuda.current_device()),
+    )
+
+
 def ultraep_placement_kwargs(moe_load_balancer) -> dict:
     """``num_nvl_ranks`` for an EvenMoE placement request, when UltraEP needs it.
 
     UltraEP solves placement once per NVLink domain. Left unset, EvenMoE treats
-    the whole EP group as one domain, which fits a single node and an NVL72
-    clique. On multi-node HGX the domain is one host, so pass the GPUs per host.
-    ``SGLANG_EVENMOE_NUM_NVL_RANKS`` overrides the choice. Only UltraEP reads
-    the value, so other placement policies get no keyword.
+    the whole EP group as one domain, which fits a single node and an EP group
+    inside one NVLink clique (an NVL72 rack). On multi-node HGX the domain is
+    one host, so pass the GPUs per host. ``SGLANG_EVENMOE_NUM_NVL_RANKS``
+    overrides the choice. Only UltraEP reads the value, so other placement
+    policies get no keyword.
+
+    The clique check is a collective over the MoE EP group, so the first call
+    has to happen on every EP rank at the same point:
+    ``create_moe_load_balancer`` makes it at startup and later requests reuse
+    the cached answer.
     """
     # The balancer's default L1 is the policy to_placement_request names.
     if getattr(moe_load_balancer, "placement_policy", None) != "ultraep":
@@ -201,9 +231,7 @@ def ultraep_placement_kwargs(moe_load_balancer) -> dict:
     elif nnodes <= 1:
         num_nvl_ranks = None
     else:
-        from sglang.srt.utils.device import is_mnnvl_fabric_device
-
-        if is_mnnvl_fabric_device():
+        if _moe_ep_group_is_one_nvlink_clique():
             # GB200/GB300 NVL72: every tray in the rack shares one NVLink domain.
             num_nvl_ranks = None
         elif ep_size % nnodes != 0:
