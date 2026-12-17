@@ -261,11 +261,10 @@ class ExpertLocationMetadata:
                 context=get_context(),
                 **ultraep_placement_kwargs(moe_load_balancer),
                 num_nodes=1 if use_flat_topology else None,
-                # The initial placement loads before the state manager exists, so
-                # every rank of the placement's EP topology counts as healthy,
-                # as the native path does.
+                # The mask can reserve space for future ranks. Before Elastic EP
+                # initializes, all ranks in this placement are healthy.
                 active_ranks=(
-                    elastic_state.active_ranks
+                    elastic_state.active_ranks[: common["ep_size"]]
                     if elastic_state is not None
                     else ElasticEPStateManager.healthy_rank_state(
                         ep_size=common["ep_size"], device=get_device().device
@@ -350,6 +349,11 @@ class ExpertLocationMetadata:
         defaults to every layer in order and is set only for a partial plan
         (a one-layer refresh)."""
 
+        from sglang.srt.eplb.moe_load_balancer_glue import (
+            get_configured_moe_load_balancer_pipeline,
+            uses_coupled_placement,
+        )
+
         num_layers, num_physical_experts = physical_to_logical_map.shape
         if physical_capacity is None:
             physical_capacity = num_physical_experts
@@ -364,6 +368,22 @@ class ExpertLocationMetadata:
         logical_to_all_physical_map_num_valid = torch.count_nonzero(
             logical_to_all_physical_map != -1, dim=-1
         )
+
+        pipeline = get_configured_moe_load_balancer_pipeline()
+        # Only stateful physical routers need the complete replica tables.
+        # Shared routing can require a placement callback (e.g. Tile Waterfill
+        # sets up P2P) without changing the physical router's local candidates.
+        if (
+            pipeline is not None
+            and not uses_coupled_placement(pipeline)
+            and _needs_replica_tables(pipeline)
+        ):
+            mlb_routing_metadata = _with_replica_tables(
+                mlb_routing_metadata,
+                physical_to_logical_map,
+                logical_to_all_physical_map.shape[1],
+                layer_ids if layer_ids is not None else range(num_layers),
+            )
 
         return ExpertLocationMetadata(
             physical_to_logical_map=physical_to_logical_map,
@@ -384,15 +404,13 @@ class ExpertLocationMetadata:
                     ),
                 )
                 if get_exec().moe.ep_dispatch_algorithm == "static"
-                or _mlb_requires_dispatch_map()
+                or (
+                    pipeline is not None
+                    and pipeline.capabilities.requires_rank_dispatch_map
+                )
                 else None
             ),
-            mlb_routing_metadata=_with_replica_tables(
-                mlb_routing_metadata,
-                physical_to_logical_map,
-                logical_to_all_physical_map.shape[1],
-                layer_ids if layer_ids is not None else range(num_layers),
-            ),
+            mlb_routing_metadata=mlb_routing_metadata or {},
         )
 
     # -------------------------------- mutation ------------------------------------
@@ -752,18 +770,24 @@ def compute_replica_tables(
     return candidates, count
 
 
+def _needs_replica_tables(pipeline) -> bool:
+    from evenmoe import RoutingPhase
+
+    return any(
+        step.spec.phase is RoutingPhase.PHYSICAL_ROUTING
+        and step.spec.requires_placement_state
+        for step in pipeline.steps
+    )
+
+
 def _with_replica_tables(
     mlb_routing_metadata: Optional[dict],
     physical_to_logical_map: torch.Tensor,
     num_logical_experts: int,
     layer_ids: Iterable[int],
 ) -> dict:
-    """``mlb_routing_metadata`` plus, for each layer, the placement's complete
-    replica tables unless the plan already published its own. Only with a load
-    balancer: native routing reads the (per-rank narrowed) map directly."""
+    """Fill in complete replica tables for layers without plan-provided tables."""
     routing = dict(mlb_routing_metadata or {})
-    if get_exec().moe.moe_load_balancer_algorithm is None:
-        return routing
     candidates, count = compute_replica_tables(
         physical_to_logical_map, num_logical_experts
     )
@@ -1176,12 +1200,3 @@ def _init_policy_layout(model_config: ModelConfig, moe_ep_rank: int, moe_load_ba
             for layer_id, state in maps.routing_metadata.items()
         },
     )
-
-
-def _mlb_requires_dispatch_map():
-    from sglang.srt.eplb.moe_load_balancer_glue import (
-        get_configured_moe_load_balancer_pipeline,
-    )
-
-    pipeline = get_configured_moe_load_balancer_pipeline()
-    return pipeline is not None and pipeline.capabilities.requires_rank_dispatch_map

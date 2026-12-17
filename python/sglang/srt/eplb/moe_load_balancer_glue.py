@@ -15,7 +15,6 @@ from typing import Optional
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.eplb.moe_routing_ledger import mark_routed
 from sglang.srt.model_executor.forward_context import (
     get_forward_context,
     has_forward_context,
@@ -86,8 +85,6 @@ def route_topk_with_mlb(
     context.resources.expert_distribution_recorder.on_select_experts(
         topk_ids=output.recorded_physical_topk_ids
     )
-    # The layer's EP dispatch consumes this (moe_routing_ledger).
-    mark_routed(layer_id)
     return StandardTopKOutput(
         topk_weights=output.topk_weights,
         topk_ids=output.topk_ids,
@@ -108,19 +105,10 @@ def get_configured_moe_load_balancer_pipeline():
 
 
 def resolve_moe_load_balancer():
-    """The MoELoadBalancer a target (Hash)TopK under construction routes through.
-
-    None for a draft, and unless the pipeline routes after TopK. ModelRunner publishes the
-    target's balancer before it builds the model, so it is bound once here
-    instead of being attached to every router after loading.
-    """
+    """Bind target routers to the balancer ModelRunner published before model construction."""
     from sglang.srt.layers.moe.utils import is_draft_moe_model
 
-    # A speculative draft keeps the native routing path.
-    if is_draft_moe_model():
-        return None
-    pipeline = get_configured_moe_load_balancer_pipeline()
-    if pipeline is None or not pipeline.capabilities.requires_post_topk_routing:
+    if is_draft_moe_model() or get_exec().moe.moe_load_balancer_algorithm is None:
         return None
     moe_load_balancer = get_context().resources.moe_load_balancer
     if moe_load_balancer is None:
@@ -129,6 +117,8 @@ def resolve_moe_load_balancer():
             "MoELoadBalancer is published; ModelRunner must create it before "
             "building the model."
         )
+    if not moe_load_balancer.routing_capabilities.requires_post_topk_routing:
+        return None
     return moe_load_balancer
 
 

@@ -11,7 +11,6 @@ EvenMoE only plans.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 from typing import Any, Callable
 
 import torch
@@ -21,7 +20,7 @@ from sglang.srt.eplb.expert_location import (
     get_global_expert_location_metadata,
 )
 from sglang.srt.eplb.moe_load_balancer_glue import ultraep_placement_kwargs
-from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.runtime_context import get_context, get_forward, get_parallel
 
 # A refresh only counts batches with at least this many global tokens: smaller
 # batches are too noisy to re-plan a layer's replicas from.
@@ -47,16 +46,6 @@ class LayerPlacementRefresher:
         self._get_model = get_model
         self._get_expert_location_updater = get_expert_location_updater
         self._refresh_gate = RefreshGate(refresh_interval)
-        self._forward_batch = None
-
-    @contextmanager
-    def forward_scope(self, forward_batch):
-        """Expose the running batch to refresh_layer, which TopK calls without it."""
-        self._forward_batch = forward_batch
-        try:
-            yield
-        finally:
-            self._forward_batch = None
 
     def refresh_layer(self, layer_id, logical_topk_ids):
         """Re-plan one layer from its current TopK and commit weights + placement
@@ -106,14 +95,15 @@ class LayerPlacementRefresher:
         """Whether this layer re-plans on this pass. Every EP rank must reach the
         same answer, since the refresh runs collectives, so only global batch
         facts decide it."""
-        forward_batch = self._forward_batch
+        forward_batch = get_forward().forward_batch
         if forward_batch is None or torch.cuda.is_current_stream_capturing():
             return False
         mode = forward_batch.global_forward_mode or forward_batch.forward_mode
-        # Decode-only passes (idle DP ranks included) do not count as batches.
-        if (
-            mode.is_decode() or mode.is_idle()
-        ) and not forward_batch.is_extend_in_batch:
+        # EAGLE changes decode to TARGET_VERIFY only on busy ranks. Keep its
+        # refresh counter in sync with idle peers unless the DP batch has prefill.
+        if not forward_batch.is_extend_in_batch and (
+            mode.is_decode_or_idle() or mode.is_target_verify()
+        ):
             return False
         if not self._refresh_gate.is_due(layer_id):
             return False
@@ -125,7 +115,7 @@ class LayerPlacementRefresher:
         num_tokens = (
             sum(counts)
             if counts is not None
-            else forward_batch.global_num_token_non_padded_cpu
+            else (forward_batch.global_num_token_non_padded_cpu or 0)
         )
         return self._refresh_gate.should_refresh(
             layer_id, representative=num_tokens >= _MIN_REPRESENTATIVE_TOKENS

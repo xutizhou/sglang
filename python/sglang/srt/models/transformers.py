@@ -50,7 +50,10 @@ from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorO
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import StandardTopKOutput
-from sglang.srt.layers.moe.utils import filter_moe_weight_param_global_expert
+from sglang.srt.layers.moe.utils import (
+    filter_moe_weight_param_global_expert,
+    is_draft_moe_model,
+)
 from sglang.srt.layers.pooler import EmbeddingPoolerOutput, Pooler, PoolingType
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import RadixAttention
@@ -61,8 +64,8 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_loader.auto_loader import AutoWeightsLoader, WeightsMapper
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.models.utils import AutoWeightsLoader, WeightsMapper
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils import get_device
 from sglang.srt.utils.custom_op import direct_register_custom_op
@@ -1140,7 +1143,20 @@ class EmbeddingMixin:
 
 class MoEMixin:
     def __init__(self, *args, **kwargs):
+        if (
+            get_exec().moe.moe_load_balancer_algorithm is not None
+            and not is_draft_moe_model()
+        ):
+            raise ValueError(
+                "The Transformers MoE backend supplies its own expert IDs and "
+                "does not support --moe-load-balancer-algorithm."
+            )
         super().__init__(*args, **kwargs)
+
+    def release_moe_layer_registry(self) -> None:
+        """Empty the module-level MoE layer registry, which keeps every layer and
+        its expert weights alive."""
+        _TRANSFORMERS_MOE_LAYERS.clear()
 
     @classmethod
     def get_model_config_for_expert_location(

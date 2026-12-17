@@ -13,12 +13,13 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-pytestmark = pytest.mark.skipif(
+requires_evenmoe = pytest.mark.skipif(
     importlib.util.find_spec("evenmoe") is None, reason="evenmoe is not installed"
 )
 
 from sglang.srt.eplb.expert_location import ExpertLocationMetadata
-from sglang.srt.runtime_context import get_context
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_context, get_forward
 
 
 def metadata(quota, layers=(0, 1)):
@@ -42,6 +43,7 @@ def metadata(quota, layers=(0, 1)):
     )
 
 
+@requires_evenmoe
 def test_partial_commit_keeps_other_layer_quota():
     from evenmoe.adapters.sglang import to_placement_snapshot
 
@@ -75,6 +77,7 @@ def test_single_layer_commit_moves_weights_before_publishing_metadata():
         buffers.append(kwargs["temp_buffers"])
 
     with (
+        get_context().override_server_args(device="cpu"),
         get_context().resources.override(expert_location_metadata=live),
         patch("torch.distributed.get_world_size", return_value=2),
         patch("torch.distributed.barrier") as initialize_group,
@@ -83,6 +86,7 @@ def test_single_layer_commit_moves_weights_before_publishing_metadata():
             side_effect=move,
         ),
     ):
+        updater.prepare_layer_buffers({1: weights})
         updater.update_layer(weights, plan, 1, nnodes=1, rank=0)
         updater.update_layer(weights, plan, 1, nnodes=1, rank=0)
     initialize_group.assert_called_once_with()
@@ -100,6 +104,48 @@ def test_single_layer_commit_moves_weights_before_publishing_metadata():
     )
 
 
+def test_layer_refresh_reuses_storage_across_quantized_and_dense_weights():
+    from sglang.srt.eplb.expert_location_updater import ExpertLocationUpdater
+    from sglang.srt.runtime_context import get_model
+
+    updater = ExpertLocationUpdater()
+    weights = {
+        0: [torch.zeros(2, 3, dtype=torch.int8), torch.ones(2, 1)],
+        1: [torch.tensor([[1.0001, 2.0], [3.0001, 4.0]])],
+    }
+    updater.prepare_layer_buffers(weights)
+    buffers = updater._layer_temp_buffers
+    assert buffers[0][0].data_ptr() == buffers[1][0].data_ptr()
+    for layer, tensors in weights.items():
+        for weight, buffer in zip(tensors, buffers[layer], strict=True):
+            assert (buffer.shape, buffer.dtype, buffer.device) == (
+                weight.shape,
+                weight.dtype,
+                weight.device,
+            )
+
+    live = metadata([])
+    plan = metadata([], layers=(1,))
+    plan.physical_to_logical_map_cpu.copy_(torch.tensor([[1, 0, 1, 0]]))
+    plan.physical_to_logical_map.copy_(plan.physical_to_logical_map_cpu)
+    expected = weights[1][0].flip(0)
+    with (
+        get_context().override_server_args(device="cpu"),
+        get_context().resources.override(expert_location_metadata=live),
+        patch("torch.distributed.get_world_size", return_value=2),
+        patch("torch.distributed.barrier") as barrier,
+    ):
+        with (
+            get_model().override(weight_cache_mode="client"),
+            pytest.raises(RuntimeError, match="moving experts"),
+        ):
+            updater.update_layer(weights[1], plan, 1, nnodes=1, rank=0)
+        barrier.assert_not_called()
+        updater.update_layer(weights[1], plan, 1, nnodes=1, rank=0)
+    torch.testing.assert_close(weights[1][0], expected, rtol=0, atol=0)
+
+
+@requires_evenmoe
 def test_routing_glue_refreshes_placement_before_routing():
     from sglang.srt.eplb.moe_load_balancer_glue import route_topk_with_mlb
 
@@ -133,6 +179,7 @@ def test_routing_glue_refreshes_placement_before_routing():
 
 
 @pytest.mark.parametrize("empty", [False, True])
+@requires_evenmoe
 def test_current_batch_refresh_includes_idle_rank_and_commits_before_routing(empty):
     from sglang.srt.eplb.layer_refresh import LayerPlacementRefresher
 
@@ -189,11 +236,9 @@ def test_current_batch_refresh_includes_idle_rank_and_commits_before_routing(emp
         get_expert_location_updater=lambda: updater,
         refresh_interval=2,
     )
-    manager._forward_batch = SimpleNamespace(
-        global_forward_mode=SimpleNamespace(
-            is_decode=lambda: False, is_idle=lambda: False
-        ),
-        forward_mode=SimpleNamespace(is_decode=lambda: True),
+    batch = SimpleNamespace(
+        global_forward_mode=ForwardMode.EXTEND,
+        forward_mode=ForwardMode.DECODE,
         is_extend_in_batch=True,
         original_global_num_tokens_cpu=[0 if empty else 2, 1024],
     )
@@ -237,6 +282,7 @@ def test_current_batch_refresh_includes_idle_rank_and_commits_before_routing(emp
         ),
         patch("torch.cuda.is_current_stream_capturing", return_value=False),
         patch.object(ExpertLocationMetadata, "_init_raw", side_effect=init_raw),
+        get_forward().scoped(forward_batch=batch),
     ):
         ids = torch.tensor([[0, 1], [0, -1]])
         if empty:
@@ -250,16 +296,12 @@ def test_current_batch_refresh_includes_idle_rank_and_commits_before_routing(emp
         manager.refresh_layer(1, ids)
         assert len(payloads) == 2
         # A decode-only pass (idle DP ranks included) neither refreshes nor counts.
-        manager._forward_batch.global_forward_mode = SimpleNamespace(
-            is_decode=lambda: True
-        )
-        manager._forward_batch.is_extend_in_batch = False
+        batch.global_forward_mode = ForwardMode.DECODE
+        batch.is_extend_in_batch = False
         before = dict(manager._refresh_gate._batches_since_refresh)
         manager.refresh_layer(1, ids)
-        manager._forward_batch.global_forward_mode = None
-        manager._forward_batch.forward_mode = SimpleNamespace(
-            is_decode=lambda: False, is_idle=lambda: True
-        )
+        batch.global_forward_mode = None
+        batch.forward_mode = ForwardMode.IDLE
         manager.refresh_layer(1, ids)
         assert manager._refresh_gate._batches_since_refresh == before
         assert len(payloads) == 2
@@ -267,7 +309,7 @@ def test_current_batch_refresh_includes_idle_rank_and_commits_before_routing(emp
 
 
 def refresh_batch(non_padded=None, dp_counts=None, decode=False):
-    mode = SimpleNamespace(is_decode=lambda: decode, is_idle=lambda: False)
+    mode = ForwardMode.DECODE if decode else ForwardMode.EXTEND
     return SimpleNamespace(
         global_forward_mode=mode,
         forward_mode=mode,
@@ -278,6 +320,29 @@ def refresh_batch(non_padded=None, dp_counts=None, decode=False):
     )
 
 
+@pytest.mark.parametrize("mode", [ForwardMode.TARGET_VERIFY, ForwardMode.IDLE])
+def test_verify_and_idle_ranks_advance_only_with_global_prefill(mode):
+    from sglang.srt.eplb.layer_refresh import LayerPlacementRefresher
+
+    batch = refresh_batch(dp_counts=[1, 0], decode=True)
+    batch.global_forward_mode = None
+    batch.forward_mode = mode
+    gate = Mock()
+    gate.should_refresh.return_value = True
+    state = SimpleNamespace(_refresh_gate=gate)
+    with (
+        get_forward().scoped(forward_batch=batch),
+        patch("torch.cuda.is_current_stream_capturing", return_value=False),
+    ):
+        assert not LayerPlacementRefresher._should_refresh_layer(state, 0)
+        gate.is_due.assert_not_called()
+        batch.is_extend_in_batch = True
+        batch.original_global_num_tokens_cpu = [512, 0]
+        assert LayerPlacementRefresher._should_refresh_layer(state, 0)
+        gate.should_refresh.assert_called_once_with(0, representative=True)
+
+
+@requires_evenmoe
 def test_refresh_decision_bootstraps_then_waits_for_representative_batches():
     from sglang.srt.eplb.layer_refresh import LayerPlacementRefresher
 
@@ -289,18 +354,19 @@ def test_refresh_decision_bootstraps_then_waits_for_representative_batches():
     )
 
     def decide(batch):
-        with manager.forward_scope(batch):
+        with get_forward().scoped(forward_batch=batch):
             return manager._should_refresh_layer(0)
 
     with patch("torch.cuda.is_current_stream_capturing", return_value=False):
         assert not decide(None)  # ModelRunner published no batch
-        assert manager._forward_batch is None  # the scope always clears it
+        assert get_forward().forward_batch is None  # the scope always clears it
         assert not decide(refresh_batch(1024, decode=True))  # decode never counts
         assert manager._refresh_gate._batches_since_refresh == {}
         assert decide(refresh_batch(100))  # the first call always bootstraps
         assert decide(refresh_batch(1024))  # a thin bootstrap is due at once
         assert not decide(refresh_batch(1024))  # 1 of 2 batches: not due
         assert not decide(refresh_batch(100))  # due, but under 512 tokens
+        assert not decide(refresh_batch())  # missing counts are not representative
         assert decide(refresh_batch(dp_counts=[256, 256]))  # DP counts sum ranks
     with patch("torch.cuda.is_current_stream_capturing", return_value=True):
         assert not decide(refresh_batch(1024))
@@ -318,22 +384,16 @@ def test_rank_counts_retain_source_rank_and_sum_recorded_steps():
             torch.testing.assert_close(value, expected)
             return torch.cat((value, value * 2), dim=dim)
 
-    accumulator = object.__new__(_StatAccumulator)
-    # Each recorded step is buffered already converted to logical experts.
-    logical = torch.tensor([[[4, 6]], [[12, 14]]], dtype=torch.int32)
-    accumulator._logical_count_of_buffered_step = SimpleNamespace(
-        get_all=lambda: logical
-    )
-    accumulator._expert_location_metadata = SimpleNamespace(
-        num_layers=1,
-        num_logical_experts=2,
-        physical_to_logical_map=torch.tensor([[0, 1, 0, 1]]),
-    )
-    accumulator._first_dump = False
-    accumulator._rank = 0
-    accumulator._get_global_average_utilization_rate = lambda: None
     with (
+        get_context().override_server_args(
+            device="cpu",
+            tp_size=2,
+            ep_size=2,
+            expert_distribution_recorder_buffer_size=2,
+            expert_balancedness_report_mode="off",
+        ),
         get_context().parallel.override(moe_ep_group=Group()),
+        patch.object(torch.get_device_module(), "empty_cache", create=True),
         patch(
             "sglang.srt.eplb.expert_distribution._keeps_per_source_rank_statistics",
             return_value=True,
@@ -343,6 +403,11 @@ def test_rank_counts_retain_source_rank_and_sum_recorded_steps():
             side_effect=AssertionError("rank counts must not be reduced"),
         ),
     ):
+        accumulator = _StatAccumulator(metadata([], layers=(0,)), rank=0)
+        for step, counts in enumerate(([1, 2, 3, 4], [5, 6, 7, 8])):
+            accumulator.append(
+                step, "primary", {"global_physical_count": torch.tensor([counts])}, {}
+            )
         output = accumulator.dump("object")
     torch.testing.assert_close(
         output["logical_count"], torch.stack((expected, expected * 2))
@@ -350,6 +415,7 @@ def test_rank_counts_retain_source_rank_and_sum_recorded_steps():
     assert output["logical_count_layout"] == "rank_layer_expert"
 
 
+@requires_evenmoe
 def test_source_counts_are_gathered_before_dispatch_even_on_deepep_auto():
     from evenmoe import MoELoadBalancer
 
@@ -376,6 +442,7 @@ def test_source_counts_are_gathered_before_dispatch_even_on_deepep_auto():
 @pytest.mark.parametrize(
     "algorithm, per_rank", [("ultraep", True), ("lplb", False), (None, False)]
 )
+@requires_evenmoe
 def test_recorder_keeps_source_ranks_when_the_placement_policy_asks(
     algorithm, per_rank
 ):
@@ -401,6 +468,7 @@ def test_recorder_keeps_source_ranks_when_the_placement_policy_asks(
         ('{"logical_count": [[[1, 2]], [[3, 4]]]}', "per source EP rank"),
     ],
 )
+@requires_evenmoe
 def test_offline_placement_rejects_missing_rank_statistics(data, message):
     from evenmoe import MoELoadBalancer
 
@@ -417,6 +485,7 @@ def test_offline_placement_rejects_missing_rank_statistics(data, message):
 
 
 @pytest.mark.parametrize("algorithm", ["ultraep", "lplb"])
+@requires_evenmoe
 def test_initial_layout_comes_from_the_placement_policy(algorithm):
     """UltraEP supplies its layout (each rank's masters, then its redundant slots
     filled round-robin with them); a policy without one keeps SGLang's trivial."""
@@ -476,6 +545,7 @@ def test_initial_layout_comes_from_the_placement_policy(algorithm):
         ({"expert_distribution_recorder_mode": "per_token"}, "stat expert"),
     ],
 )
+@requires_evenmoe
 def test_unsupported_coupled_configuration_fails_early(overrides, message):
     from sglang.srt.arg_groups.moe_hook import handle_moe_load_balancer
 
@@ -503,15 +573,14 @@ def test_unsupported_coupled_configuration_fails_early(overrides, message):
 
 
 @pytest.mark.parametrize("per_layer", [False, True])
+@requires_evenmoe
 def test_per_layer_refresh_replaces_the_periodic_rebalance(per_layer):
+    from evenmoe import MoELoadBalancer
+
     from sglang.srt.eplb.layer_refresh import LayerPlacementRefresher
     from sglang.srt.model_executor import model_runner as model_runner_module
 
-    runner = object.__new__(model_runner_module.ModelRunner)
-    runner.is_draft_worker = False
-    runner.model_config = object()
-    from evenmoe import MoELoadBalancer
-
+    runner = SimpleNamespace(is_draft_worker=False, model_config=object())
     # The balancer's default L1 comes from --eplb-algorithm for every pipeline;
     # only the routing pipeline decides whether placement refreshes per layer.
     runner.moe_load_balancer = MoELoadBalancer.from_algorithm(
@@ -527,7 +596,7 @@ def test_per_layer_refresh_replaces_the_periodic_rebalance(per_layer):
         context.resources.override(mlb_placement_refresh=None),
         patch.object(model_runner_module, "EPLBManager") as manager_cls,
     ):
-        runner.maybe_init_eplb_manager()
+        model_runner_module.ModelRunner.maybe_init_eplb_manager(runner)
         refresh = context.resources.mlb_placement_refresh
     if per_layer:
         # No periodic rebalance runs, so no EPLBManager starts the recorder.
