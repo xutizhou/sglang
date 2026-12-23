@@ -2204,6 +2204,9 @@ class Envs:
     # Prefill-graph shapes of at least this many tokens run the tail from the tail
     # graphs in a break (measured crossover 1536-2048 tokens on GB300 TP4).
     SGLANG_DSV4_DECODER_TAIL_GRAPH_MIN_PREFILL_TOKENS = EnvInt(2048)
+    # Decoder SWA bounded replay: a prefill chunk runs the tail layers only over its
+    # ordinary window near the prompt end and only one row on far chunks.
+    SGLANG_OPT_DSV41_PROMPT_WINDOW_TAIL = EnvBool(False)
     # Paged KV layout of the DeepSeek-V4 family pools: "v4" (584 B/token, every
     # GPU), "v41" (the SM100 FlashMLA V4.1 formats: 528 B fp8 SWA cache, fp8 or
     # fp4 compressed caches), "v41_new" (the same bytes interleaved per token, for

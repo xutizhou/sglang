@@ -445,19 +445,34 @@ class BuildCausalSwaPageIndices:
         )
 
 
+def _prompt_tail_width(window: int, rest: int) -> int:
+    # Trim query rows only. Keep the existing replay read floor.
+    return max(1, min(window, 2 * window - rest))
+
+
 def late_layer_tail_lens(
     extend_lens_cpu: list[int],
     tail_len: int,
     whole_extend: Optional[list[bool]] = None,
+    prompt_rest_lens: Optional[list[int]] = None,
 ) -> list[int]:
     """Each request's late-layer tail: its last min(tail_len, extend_len) tokens,
-    or its whole extend where whole_extend is set."""
-    if whole_extend is None:
-        return [min(tail_len, n) for n in extend_lens_cpu]
-    return [
-        n if whole else min(tail_len, n)
-        for n, whole in zip(extend_lens_cpu, whole_extend)
-    ]
+    or its whole extend where whole_extend is set. With prompt_rest_lens (prompt
+    tokens left after each extend), keep at most one window in the prompt's
+    last two windows and at least the extend's last row."""
+    if prompt_rest_lens is None:
+        tails = [min(tail_len, n) for n in extend_lens_cpu]
+    else:
+        tails = [
+            n if rest < 0 else min(n, _prompt_tail_width(tail_len, rest))
+            for n, rest in zip(extend_lens_cpu, prompt_rest_lens, strict=True)
+        ]
+    if whole_extend is not None:
+        return [
+            n if whole else t
+            for n, t, whole in zip(extend_lens_cpu, tails, whole_extend, strict=True)
+        ]
+    return tails
 
 
 def late_layer_tail_layout(
@@ -467,6 +482,7 @@ def late_layer_tail_layout(
     tail_len: int,
     device: torch.device,
     whole_extend: Optional[list[bool]] = None,
+    prompt_rest_lens: Optional[list[int]] = None,
 ) -> tuple[torch.Tensor, list[int], torch.Tensor]:
     """Tail rows of each prefill extend: its last min(tail_len, extend_len) tokens,
     or its whole extend where whole_extend is set.
@@ -481,8 +497,11 @@ def late_layer_tail_layout(
             tail_len=tail_len,
             device=device,
             whole_extend=whole_extend,
+            prompt_rest_lens=prompt_rest_lens,
         )
-    tail_lens_cpu = late_layer_tail_lens(extend_lens_cpu, tail_len)
+    tail_lens_cpu = late_layer_tail_lens(
+        extend_lens_cpu, tail_len, prompt_rest_lens=prompt_rest_lens
+    )
     if len(extend_lens_cpu) == 1:
         n, t, s = extend_lens_cpu[0], tail_lens_cpu[0], seq_lens_cpu[0]
         floor = torch.full((t,), max(0, s - tail_len), dtype=torch.int32, device=device)
@@ -505,6 +524,24 @@ def late_layer_tail_layout(
     return token_indices, tail_lens_cpu, floor
 
 
+def needs_prompt_replay_batch(
+    extend_lens: list[int],
+    seq_lens: list[int],
+    window: int,
+    whole_extend: Optional[list[bool]] = None,
+) -> bool:
+    """vLLM #65524 eager dispatch: does any prefill trim or narrow a live read?"""
+    for i, (q, end) in enumerate(zip(extend_lens, seq_lens, strict=True)):
+        if not q or (whole_extend is not None and whole_extend[i]):
+            continue
+        prefix = end - q
+        # A floor past the beginning of the query trims rows. A lower one can
+        # still hide keys from its first query. At equality plain SWA suffices.
+        if end - window > max(0, prefix - window + 1):
+            return True
+    return False
+
+
 def _whole_extend_tail_layout(
     *,
     extend_lens_cpu: list[int],
@@ -512,16 +549,23 @@ def _whole_extend_tail_layout(
     tail_len: int,
     device: torch.device,
     whole_extend: list[bool],
+    prompt_rest_lens: Optional[list[int]] = None,
 ) -> tuple[torch.Tensor, list[int], torch.Tensor]:
-    tail_lens_cpu = late_layer_tail_lens(extend_lens_cpu, tail_len, whole_extend)
+    tail_lens_cpu = late_layer_tail_lens(
+        extend_lens_cpu, tail_len, whole_extend, prompt_rest_lens
+    )
     token_indices, floor, start = [], [], 0
     for n, t, s, whole in zip(
-        extend_lens_cpu, tail_lens_cpu, seq_lens_cpu, whole_extend
+        extend_lens_cpu, tail_lens_cpu, seq_lens_cpu, whole_extend, strict=True
     ):
         token_indices.append(torch.arange(start + n - t, start + n))
         # A whole extend's rows sit at s - t or later, so its floor never cuts
         # their plain window.
-        row_floor = max(0, s - t - tail_len) if whole else max(0, s - tail_len)
+        row_floor = (
+            (0 if prompt_rest_lens is not None else max(0, s - t - tail_len))
+            if whole
+            else max(0, s - tail_len)
+        )
         floor.append(torch.full((t,), row_floor, dtype=torch.int32))
         start += n
     return (

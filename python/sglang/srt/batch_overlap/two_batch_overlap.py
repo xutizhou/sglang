@@ -726,6 +726,7 @@ class TboForwardBatchPreparer:
             "extend_seq_lens_cpu",
             "extend_logprob_start_lens_cpu",
             "extend_is_final_cpu",
+            "extend_prompt_rest_lens_cpu",
             "lora_ids",
             "rids",
         ]:
@@ -843,6 +844,7 @@ class TboForwardBatchPreparer:
                 global_num_tokens_padded_cpu=None,
                 global_late_layer_num_tokens_cpu=None,
                 global_late_layer_tail_graph_compatible=False,
+                global_prompt_replay_required=None,
                 global_dp_buffer_len=global_dp_buffer_len,
                 global_num_tokens_for_logprob_gpu=None,
                 global_num_tokens_for_logprob_cpu=None,

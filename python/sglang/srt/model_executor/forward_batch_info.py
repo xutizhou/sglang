@@ -51,15 +51,18 @@ from sglang.srt.layers.dp_attention import (
     set_is_extend_in_batch,
     world_dp_gather_enabled,
 )
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_deepseek_mha_mixin import (
     ForwardBatchDeepSeekMHAMixin,
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_exec,
     get_flags,
     get_lora,
     get_parallel,
+    get_schedule,
     mamba_cache_chunk_size,
 )
 from sglang.srt.speculative.spec_info import SpecInputType
@@ -84,7 +87,7 @@ if TYPE_CHECKING:
     from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
     from sglang.srt.managers.req_types import MultimodalInputs, TokenIdRows
-    from sglang.srt.managers.schedule_batch import ScheduleBatch
+    from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
     from sglang.srt.mem_cache.kv.alloc.iteration_ids import Cols, IterationIds
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
@@ -438,6 +441,54 @@ def spec_mrope_token_deltas(
     return torch.cat((deltas, deltas.new_zeros(1)))[req]
 
 
+def _can_trim_prompt_window_tail(
+    *, model_is_multimodal: bool, supports_tail_reduction: bool
+) -> bool:
+    # vLLM #65524 protects max_graph_tokens + 2*window and disables its
+    # rule when a scheduled cut may land inside a graph. This option is eager-only:
+    # opt out for either kind of graph instead of guessing a capture bound.
+    from sglang.srt.layers.attention.deepseek_v4_backend import SWA_WINDOW
+
+    schedule = get_schedule()
+    parallel = get_parallel()
+    return (
+        supports_tail_reduction
+        and not model_is_multimodal
+        and get_disagg().disaggregation_mode == "prefill"
+        and parallel.attn_cp_size == 1
+        and parallel.pp_size == 1
+        and get_exec().graph.cuda_graph_config.prefill.backend == Backend.DISABLED
+        and envs.SGLANG_DSV4_DECODER_TAIL_GRAPH_MAX_ROWS.get() == 0
+        and not schedule.enable_priority_scheduling
+        and not schedule.enable_dynamic_chunking
+        and schedule.page_size >= 2 * SWA_WINDOW
+        and (schedule.chunked_prefill_size or 0) >= schedule.page_size
+        and (schedule.max_prefill_tokens or 0) > SWA_WINDOW
+    )
+
+
+def prompt_rest_lens_of(
+    reqs: List[Req], seq_lens: List[int], decoding_req_ids: Set[int]
+) -> List[int]:
+    """Prompt tokens each request prefills after this extend, from the batch's own
+    ends (an encoder replay batch ends at its prefix); a decode row has none."""
+    # Preserve a reader's ordinary chunk history even before its first requested
+    # prompt logprob/hidden row. A streaming session can lend KV to a later turn.
+    return [
+        -1
+        if (
+            id(req) in decoding_req_ids
+            or req.return_logprob
+            or req.return_hidden_states
+            or req.return_routed_experts
+            or req.session is not None
+            or req.multimodal_inputs is not None
+        )
+        else max(0, len(req.full_untruncated_fill_ids) - end)
+        for req, end in zip(reqs, seq_lens, strict=True)
+    ]
+
+
 @dataclass
 class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     """Store all inputs of a forward pass."""
@@ -633,6 +684,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     extend_seq_lens_cpu: Optional[List[int]] = None
     mix_dcp: Optional[Any] = None
     extend_logprob_start_lens_cpu: Optional[List[int]] = None
+    # Prompt tokens each request prefills after this extend (decoder SWA tail rows).
+    extend_prompt_rest_lens_cpu: Optional[List[int]] = None
     extend_input_logprob_token_ids_gpu: Optional[torch.Tensor] = None
 
     # For DP attention (MLP sync sizes)
@@ -725,6 +778,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # the exchange.
     global_late_layer_num_tokens_cpu: Optional[List[int]] = None
     global_late_layer_tail_graph_compatible: bool = False
+    global_prompt_replay_required: Optional[bool] = None
 
     # For Qwen2-VL
     mrope_positions: torch.Tensor = None
@@ -1008,6 +1062,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
         contains_last_prefill_chunk = False
         extend_is_final_cpu = None
+        prompt_rest_lens = None
         if batch.forward_mode.is_extend_without_speculative():
             decoding_req_ids = {id(req) for req in (batch.decoding_reqs or ())}
             extend_is_final_cpu = [
@@ -1020,6 +1075,21 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 for req, final in zip(batch.reqs, extend_is_final_cpu)
                 if id(req) not in decoding_req_ids
             )
+            if (
+                envs.SGLANG_OPT_DSV41_PROMPT_WINDOW_TAIL.get()
+                and seq_lens_cpu is not None
+                and _can_trim_prompt_window_tail(
+                    model_is_multimodal=model_runner.model_config.is_multimodal,
+                    supports_tail_reduction=getattr(
+                        model_runner.attn_backend,
+                        "supports_prompt_tail_reduction",
+                        False,
+                    ),
+                )
+            ):
+                prompt_rest_lens = prompt_rest_lens_of(
+                    batch.reqs, seq_lens_cpu.tolist(), decoding_req_ids
+                )
 
         from sglang.srt.model_executor.model_runner import ModelRunner
 
@@ -1083,6 +1153,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             beam=beam,
             contains_last_prefill_chunk=contains_last_prefill_chunk,
             extend_is_final_cpu=extend_is_final_cpu,
+            extend_prompt_rest_lens_cpu=prompt_rest_lens,
             spec_algorithm=batch.spec_algorithm,
             capture_hidden_mode=capture_hidden_mode,
             return_hidden_states_before_norm=return_hidden_states_before_norm,
@@ -2008,17 +2079,28 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     self.forward_mode.is_idle()
                     or self.forward_mode.is_extend_without_speculative()
                 )
-                late_layout = torch.empty(2 * sync_group_size, dtype=torch.int64)
+                local = [local_late_rows, int(tail_graph_compatible)]
+                if envs.SGLANG_OPT_DSV41_PROMPT_WINDOW_TAIL.get():
+                    vote = getattr(
+                        model_runner.attn_backend, "prompt_replay_vote", None
+                    )
+                    # Use the existing host collective, including idle peers.
+                    local.append(int(vote(self)) if vote is not None else 1)
+                late_layout = torch.empty(
+                    len(local) * sync_group_size, dtype=torch.int64
+                )
                 all_gather_single(
                     late_layout,
-                    torch.tensor(
-                        [local_late_rows, tail_graph_compatible], dtype=torch.int64
-                    ),
+                    torch.tensor(local, dtype=torch.int64),
                     group=get_parallel().tp_group.cpu_group,
                 )
-                late_rows, tail_graph_votes = late_layout.view(-1, 2).T.tolist()
+                late_rows, tail_graph_votes, *prompt_votes = late_layout.view(
+                    -1, len(local)
+                ).T.tolist()
                 self.global_late_layer_num_tokens_cpu = late_rows
                 self.global_late_layer_tail_graph_compatible = all(tail_graph_votes)
+                if prompt_votes:
+                    self.global_prompt_replay_required = any(prompt_votes[0])
 
         TboForwardBatchPreparer.prepare(
             batch=self, is_draft_worker=model_runner.is_draft_worker
@@ -2148,6 +2230,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         if self.extend_logprob_start_lens_cpu is not None:
             self.extend_logprob_start_lens_cpu = self.extend_logprob_start_lens_cpu + (
                 [0] * (bs - len(self.extend_logprob_start_lens_cpu))
+            )
+        if self.extend_prompt_rest_lens_cpu is not None:
+            self.extend_prompt_rest_lens_cpu.extend(
+                [0] * (bs - len(self.extend_prompt_rest_lens_cpu))
             )
 
         if self.rids_int is not None:

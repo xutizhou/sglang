@@ -29,6 +29,7 @@ from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
     ExpandPrefillCausally,
     late_layer_tail_layout,
     late_layer_tail_lens,
+    needs_prompt_replay_batch,
 )
 from sglang.kernels.ops.attention.dsv4.decode_attention_sm100 import (
     can_use_swapab_attention,
@@ -1134,7 +1135,10 @@ def late_layer_num_tokens(forward_batch: ForwardBatch, *, dspark: bool) -> int:
     whole_extend = late_layer_whole_extend(forward_batch, dspark=dspark)
     return sum(
         late_layer_tail_lens(
-            forward_batch.extend_seq_lens_cpu, SWA_WINDOW, whole_extend
+            forward_batch.extend_seq_lens_cpu,
+            SWA_WINDOW,
+            whole_extend,
+            prompt_rest_lens=forward_batch.extend_prompt_rest_lens_cpu,
         )
     )
 
@@ -1216,7 +1220,6 @@ class DSV4Metadata:
     # Built at the runner's prefill WAR boundary when the fast path is on,
     # otherwise lazily by ``_forward_prefill_sparse``.
     sparse_prefill_cache: Optional[SparsePrefillChunkCache] = None
-
     # Set only on the metadata built for the late layers under bounded SWA replay.
     late_layer_tail: Optional[LateLayerTail] = None
     # Captured with the late layers on a tail block (decoder SWA bounded replay
@@ -1921,6 +1924,40 @@ class DeepseekV4AttnBackend(
             forward_batch, dspark=self.model_runner.spec_algorithm.is_dspark()
         )
 
+    def prompt_replay_vote(self, batch: ForwardBatch) -> bool:
+        if not batch.forward_mode.is_extend_without_speculative():
+            return False
+        rest = batch.extend_prompt_rest_lens_cpu
+        if rest is None:
+            return True  # Preserve ordinary bounded replay for this extend.
+        return needs_prompt_replay_batch(
+            batch.extend_seq_lens_cpu,
+            batch.seq_lens_cpu.tolist(),
+            SWA_WINDOW,
+            late_layer_whole_extend(
+                batch, dspark=self.model_runner.spec_algorithm.is_dspark()
+            ),
+        )
+
+    def _needs_eager_tail(self, batch: ForwardBatch) -> bool:
+        if batch.extend_prompt_rest_lens_cpu is None:
+            return True
+        if get_parallel().attn_dp_size > 1:
+            # No shared verdict (e.g. a TBO child): keep the established DP path.
+            return batch.global_prompt_replay_required is not False
+        return self.prompt_replay_vote(batch)
+
+    @property
+    def supports_prompt_tail_reduction(self) -> bool:
+        # This eager implementation uses paged CUDA SWA. The request-window
+        # ring and TRT-LLM's combined tables require their own source views.
+        return (
+            _is_cuda
+            and not self.is_dspark_draft
+            and not self.trtllm_attn
+            and self.token_to_kv_pool.request_window is None
+        )
+
     def vote_prefill_cuda_graph(self, batch: ScheduleBatch) -> bool:
         """`can_run_prefill_cuda_graph`'s late-layer tail check judged from the
         schedule batch, for the DP prefill-graph vote: no rank replays the graph
@@ -2009,6 +2046,7 @@ class DeepseekV4AttnBackend(
             whole_extend=late_layer_whole_extend(
                 forward_batch, dspark=self.model_runner.spec_algorithm.is_dspark()
             ),
+            prompt_rest_lens=forward_batch.extend_prompt_rest_lens_cpu,
         )
         if self.encoder_row_floor is not None:
             # Folded hits: a tail row never reads below its request's replay start.
@@ -3058,6 +3096,7 @@ class DeepseekV4AttnBackend(
                 self._build_late_layer_tail_metadata(forward_batch)
                 if self.enable_decoder_swa_bounded_replay
                 and forward_batch.forward_mode.is_extend_without_speculative()
+                and self._needs_eager_tail(forward_batch)
                 else None
             )
 

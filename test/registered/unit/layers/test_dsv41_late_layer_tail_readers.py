@@ -76,6 +76,24 @@ class TestWholeExtendRequests(CustomTestCase):
 
 
 class TestWholeExtendLayout(CustomTestCase):
+    def test_prompt_tail_trims_early_rows_without_moving_the_read_floor(self):
+        # Two 4K chunks of different requests: one has another chunk to come,
+        # the other is the last chunk. Compare each retained row to the baseline.
+        args = dict(
+            extend_lens_cpu=[4096, 4096],
+            seq_lens_cpu=[4096, 8192],
+            tail_len=SWA_WINDOW,
+            device=CPU,
+        )
+        full, _, full_floor = late_layer_tail_layout(**args)
+        rows, lens, floor = late_layer_tail_layout(
+            **args, prompt_rest_lens=[4096, 0]
+        )
+        self.assertEqual(lens, [1, SWA_WINDOW])
+        keep = torch.arange(SWA_WINDOW - 1, 2 * SWA_WINDOW)
+        torch.testing.assert_close(rows, full[keep])
+        torch.testing.assert_close(floor, full_floor[keep])
+
     def test_other_requests_match_the_window_layout(self):
         extend_lens, seq_lens = [200, 300, 50], [300, 600, 50]
         token_indices, tail_lens, floor = late_layer_tail_layout(

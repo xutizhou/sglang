@@ -960,6 +960,15 @@ def _low_ratio_sources_break(attn_backend, forward_batch) -> bool:
     )
 
 
+def _prepared_decoder_tail(backend, forward_batch):
+    metadata = backend.tail_forward_metadata
+    if metadata is None:
+        # Plain eager batch: no rank dropped rows or narrowed a live SWA read.
+        assert forward_batch.extend_prompt_rest_lens_cpu is not None
+        return None
+    return metadata.late_layer_tail
+
+
 def deepseek_v4_write_tail_source_kv(layer, x, positions) -> None:
     # Like the sources above: the compressor syncs with the host.
     forward_batch = get_tc_piecewise_forward_context().forward_batch
@@ -4273,8 +4282,9 @@ class DeepseekV4Model(nn.Module):
             and forward_batch.forward_mode.is_extend_without_speculative()
         ):
             attn_backend = get_attn_backend()
-            tail = attn_backend.tail_forward_metadata.late_layer_tail
-            self._check_late_layer_tail_readers(forward_batch, tail)
+            tail = _prepared_decoder_tail(attn_backend, forward_batch)
+            if tail is not None:
+                self._check_late_layer_tail_readers(forward_batch, tail)
         tail_in_graph = (
             tail is not None
             and tail.scatter_indices is not None
@@ -4285,6 +4295,7 @@ class DeepseekV4Model(nn.Module):
         if (
             self.late_layer_start is not None
             and get_parallel().attn_dp_size > 1
+            and forward_batch.global_prompt_replay_required is not False
             # The prefill graph's capture batch leaves is_extend_in_batch unset.
             and (forward_batch.is_extend_in_batch or tail_in_graph or _is_hip)
         ):
@@ -5249,7 +5260,7 @@ class DeepseekV4ForCausalLM(
             and self.model.late_layer_start is not None
             and forward_batch.forward_mode.is_extend_without_speculative()
         ):
-            return get_attn_backend().tail_forward_metadata.late_layer_tail
+            return _prepared_decoder_tail(get_attn_backend(), forward_batch)
         return None
 
     @staticmethod
