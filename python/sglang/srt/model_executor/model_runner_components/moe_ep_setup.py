@@ -51,6 +51,12 @@ def create_moe_load_balancer(*, model_config: ModelConfig):
         )
     moe_load_balancer = MoELoadBalancer.from_algorithm(**kwargs)
     context.resources.moe_load_balancer = moe_load_balancer
+
+    from sglang.srt.eplb.moe_load_balancer_glue import ultraep_placement_kwargs
+
+    # Resolve UltraEP's NVLink domain now, while every EP rank is at the same
+    # point: it may run a collective, and a bad domain size fails at startup.
+    ultraep_placement_kwargs(moe_load_balancer)
     return moe_load_balancer
 
 
