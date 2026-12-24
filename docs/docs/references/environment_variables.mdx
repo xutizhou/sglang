@@ -437,7 +437,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_LOG_EXPERT_LOCATION_METADATA` | Log expert-location metadata. | `false` |
 | `SGLANG_EXPERT_LOCATION_UPDATER_LOG_INPUT` | Log inputs to the expert-location updater. | `false` |
 | `SGLANG_EXPERT_LOCATION_UPDATER_LOG_METRICS` | Log metrics from the expert-location updater. | `false` |
-| `SGLANG_EVENMOE_NUM_NVL_RANKS` | Number of EP ranks that share one NVLink domain for EvenMoE UltraEP placement. When unset, SGLang leaves it to EvenMoE (the whole EP group) on a single node or when every EP rank is in one NVLink clique, and uses the GPUs per host otherwise. Set it when the EP group has more than 72 ranks, since UltraEP solves at most 72 ranks per domain. It must evenly divide the EP group. | Not set |
+| `SGLANG_EVENMOE_NUM_NVL_RANKS` | Number of EP ranks that share one NVLink domain for EvenMoE UltraEP placement. When unset, SGLang passes the whole EP group on a single node or when every EP rank is in one NVLink clique, and the GPUs per host otherwise. Set it when the EP group has more than 72 ranks, since UltraEP solves at most 72 ranks per domain. It must evenly divide the EP group. | Not set |
 
 ## AMD & ROCm
 

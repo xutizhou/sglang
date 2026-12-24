@@ -198,12 +198,9 @@ def test_current_batch_refresh_includes_idle_rank_and_commits_before_routing(emp
     )
 
     def solve(request):
-        # One node leaves the domain unset: EvenMoE before #39 fills in the
-        # whole group (ep_size // nnodes = 2), after #39 it stays unset.
-        assert request.policy.metadata in (
-            {"rank": 0},
-            {"rank": 0, "num_nvl_ranks": 2},
-        )
+        # One node: the glue passes the whole group (ep_size = 2) explicitly,
+        # the same with EvenMoE main and with the evenmoe#39 branch.
+        assert request.policy.metadata == {"rank": 0, "num_nvl_ranks": 2}
         torch.testing.assert_close(
             request.stats.logical_count[:, 0],
             torch.tensor([[0, 0] if empty else [2, 1], [4, 2]], dtype=torch.int32),
@@ -211,7 +208,7 @@ def test_current_batch_refresh_includes_idle_rank_and_commits_before_routing(emp
         events.append("solve")
         return layer_plan
 
-    mlb = Mock()
+    mlb = Mock(placement_policy="ultraep")
     mlb.routing_capabilities.requires_placement_state = True
     # EvenMoE combines the counts over SGLang's MoE EP group and plans the
     # layer, the real way, with a per-source-rank planner standing in for UltraEP.
@@ -610,6 +607,10 @@ def test_per_layer_refresh_replaces_the_periodic_rebalance(per_layer):
         assert refresh is None
 
 
+def nvl_meta(num_nvl_ranks, rank=0):
+    return {"policy_metadata": {"rank": rank, "num_nvl_ranks": num_nvl_ranks}}
+
+
 def nvl_kwargs(
     ep_size,
     nnodes,
@@ -617,6 +618,7 @@ def nvl_kwargs(
     override=None,
     one_clique=False,
     placement=None,
+    rank=0,
 ):
     """ultraep_placement_kwargs() for a topology, as the placement paths call it.
 
@@ -629,7 +631,7 @@ def nvl_kwargs(
         envs.SGLANG_EVENMOE_NUM_NVL_RANKS.clear()
     env = envs.SGLANG_EVENMOE_NUM_NVL_RANKS.override(override)
     with (
-        context.parallel.override(ep_size=ep_size, nnodes=nnodes),
+        context.parallel.override(ep_size=ep_size, nnodes=nnodes, moe_ep_rank=rank),
         patch(
             "sglang.srt.eplb.moe_load_balancer_glue._moe_ep_group_is_one_nvlink_clique",
             return_value=one_clique,
@@ -643,25 +645,23 @@ def nvl_kwargs(
         )
 
 
-def test_ultraep_nvl_domain_single_node_leaves_the_whole_group():
-    assert nvl_kwargs(ep_size=8, nnodes=1) == {}
+def test_ultraep_nvl_domain_single_node_passes_the_whole_group():
+    assert nvl_kwargs(ep_size=8, nnodes=1) == nvl_meta(8)
     # A single node is one domain whatever its fabric.
-    assert nvl_kwargs(ep_size=8, nnodes=1, one_clique=True) == {}
+    assert nvl_kwargs(ep_size=8, nnodes=1, one_clique=True) == nvl_meta(8)
 
 
 def test_ultraep_nvl_domain_multi_node_hgx_is_the_gpus_per_host():
-    assert nvl_kwargs(ep_size=16, nnodes=2) == {"num_nvl_ranks": 8}
-    assert nvl_kwargs(ep_size=64, nnodes=8) == {"num_nvl_ranks": 8}
+    assert nvl_kwargs(ep_size=16, nnodes=2) == nvl_meta(8)
+    assert nvl_kwargs(ep_size=64, nnodes=8) == nvl_meta(8)
 
 
 def test_ultraep_nvl_domain_nvl72_or_override():
-    # NVL72: every tray shares one NVLink domain, so leave it unset.
-    assert nvl_kwargs(ep_size=16, nnodes=4, one_clique=True) == {}
+    # NVL72: every tray shares one NVLink domain, so pass the whole group.
+    assert nvl_kwargs(ep_size=16, nnodes=4, one_clique=True) == nvl_meta(16)
     # An override wins over the topology, on HGX and on NVL72.
-    assert nvl_kwargs(ep_size=16, nnodes=2, override=4) == {"num_nvl_ranks": 4}
-    assert nvl_kwargs(ep_size=16, nnodes=4, one_clique=True, override=8) == {
-        "num_nvl_ranks": 8
-    }
+    assert nvl_kwargs(ep_size=16, nnodes=2, override=4) == nvl_meta(4)
+    assert nvl_kwargs(ep_size=16, nnodes=4, one_clique=True, override=8) == nvl_meta(8)
 
 
 def test_ultraep_nvl_domain_clique_check_runs_once():
@@ -696,10 +696,10 @@ def test_ultraep_nvl_domain_ep128_needs_the_override():
     for nnodes, one_clique in [(1, False), (32, True)]:
         with pytest.raises(ValueError, match="SGLANG_EVENMOE_NUM_NVL_RANKS"):
             nvl_kwargs(ep_size=128, nnodes=nnodes, one_clique=one_clique)
-    assert nvl_kwargs(ep_size=128, nnodes=16, override=64) == {"num_nvl_ranks": 64}
+    assert nvl_kwargs(ep_size=128, nnodes=16, override=64) == nvl_meta(64)
     # Multi-node HGX with 8 GPUs per host already splits EP128 into domains of 8.
-    assert nvl_kwargs(ep_size=128, nnodes=16) == {"num_nvl_ranks": 8}
-    assert nvl_kwargs(ep_size=128, nnodes=1, override=64) == {"num_nvl_ranks": 64}
+    assert nvl_kwargs(ep_size=128, nnodes=16) == nvl_meta(8)
+    assert nvl_kwargs(ep_size=128, nnodes=1, override=64) == nvl_meta(64)
 
 
 @pytest.mark.parametrize("override", [3, 0, -8, 128])
@@ -735,7 +735,9 @@ def test_both_placement_paths_pass_the_ultraep_nvl_domain():
     seen = []
 
     def capture(*args, **kwargs):
-        seen.append(kwargs.get("num_nvl_ranks", "absent"))
+        seen.append(
+            (kwargs.get("policy_metadata", "absent"), "num_nvl_ranks" in kwargs)
+        )
         raise _StopPlacement
 
     context = get_context()
@@ -748,7 +750,7 @@ def test_both_placement_paths_pass_the_ultraep_nvl_domain():
         context.override_server_args(
             device="cpu", moe_load_balancer_algorithm="ultraep"
         ),
-        context.parallel.override(ep_size=16, nnodes=2),
+        context.parallel.override(ep_size=16, nnodes=2, moe_ep_rank=0),
         patch.object(ExpertLocationMetadata, "_init_common", return_value=common),
         patch("evenmoe.adapters.sglang.to_placement_request", side_effect=capture),
         patch(
@@ -783,11 +785,61 @@ def test_both_placement_paths_pass_the_ultraep_nvl_domain():
         ):
             with pytest.raises(_StopPlacement):
                 refresher.refresh_layer(0, torch.zeros(1, 2, dtype=torch.int32))
-    assert seen == [8, 8]
+    assert seen == [({"rank": 0, "num_nvl_ranks": 8}, False)] * 2
 
 
 class _StopPlacement(Exception):
     pass
+
+
+def test_ultraep_nvl_domain_carries_the_moe_ep_rank():
+    assert nvl_kwargs(ep_size=16, nnodes=2, rank=3) == nvl_meta(8, rank=3)
+    assert nvl_kwargs(ep_size=16, nnodes=4, one_clique=True, rank=3) == nvl_meta(
+        16, rank=3
+    )
+
+
+@pytest.mark.parametrize(
+    "ep_size, nnodes, one_clique, override, expected",
+    [
+        # Resolved domain: multi-node HGX uses the GPUs per host.
+        (16, 2, False, None, 8),
+        (16, 2, False, 4, 4),
+        # One NVLink domain for the whole EP group: ep_size is passed explicitly,
+        # so EvenMoE never falls back to its own default.
+        (8, 1, False, None, 8),
+        (16, 4, True, None, 16),
+        # NVL72 with an override that splits the rack.
+        (16, 4, True, 8, 8),
+    ],
+)
+@requires_evenmoe
+def test_ultraep_nvl_domain_reaches_evenmoe_policy_metadata(
+    ep_size, nnodes, one_clique, override, expected
+):
+    """The real to_placement_request keeps the domain the glue resolved."""
+    from evenmoe.adapters.sglang import to_placement_request
+
+    context = get_context()
+    with (
+        context.override_server_args(
+            device="cpu", moe_load_balancer_algorithm="ultraep"
+        ),
+        context.resources.override(
+            mlb_model_info={"num_logical_experts": ep_size, "num_groups": 1},
+        ),
+    ):
+        kwargs = nvl_kwargs(
+            ep_size=ep_size,
+            nnodes=nnodes,
+            one_clique=one_clique,
+            override=override,
+        )
+        with context.parallel.override(ep_size=ep_size, nnodes=nnodes, moe_ep_rank=0):
+            request = to_placement_request(context=context, **kwargs)
+    assert request.policy.name == "ultraep"
+    assert request.policy.metadata["num_nvl_ranks"] == expected
+    assert request.policy.metadata["rank"] == 0
 
 
 if __name__ == "__main__":

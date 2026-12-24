@@ -205,14 +205,19 @@ def _moe_ep_group_is_one_nvlink_clique() -> bool:
 
 
 def ultraep_placement_kwargs(moe_load_balancer) -> dict:
-    """``num_nvl_ranks`` for an EvenMoE placement request, when UltraEP needs it.
+    """``policy_metadata`` for an EvenMoE placement request, when UltraEP needs it.
 
-    UltraEP solves placement once per NVLink domain. Left unset, EvenMoE treats
-    the whole EP group as one domain, which fits a single node and an EP group
-    inside one NVLink clique (an NVL72 rack). On multi-node HGX the domain is
-    one host, so pass the GPUs per host. ``SGLANG_EVENMOE_NUM_NVL_RANKS``
-    overrides the choice. Only UltraEP reads the value, so other placement
-    policies get no keyword.
+    UltraEP solves placement once per NVLink domain and reads the domain size
+    from ``policy.metadata["num_nvl_ranks"]``. EvenMoE fills that in itself
+    only when no ``policy_metadata`` is given, and its default depends on the
+    EvenMoE version (the GPUs per host, or the whole EP group), so always pass
+    the resolved size explicitly through the existing ``policy_metadata``
+    argument. On a single node and on an EP group inside one NVLink clique (an
+    NVL72 rack) the whole EP group is one domain, so pass ``ep_size``. On
+    multi-node HGX the domain is one host, so pass the GPUs per host.
+    ``SGLANG_EVENMOE_NUM_NVL_RANKS`` overrides the choice. ``rank`` is passed
+    alongside, as EvenMoE would fill it in. Only UltraEP reads the metadata, so
+    other placement policies get no keyword.
 
     The clique check is a collective over the MoE EP group, so the first call
     has to happen on every EP rank at the same point:
@@ -229,11 +234,12 @@ def ultraep_placement_kwargs(moe_load_balancer) -> dict:
     if override is not None:
         num_nvl_ranks = override
     elif nnodes <= 1:
-        num_nvl_ranks = None
+        # One node is one NVLink domain: the whole EP group.
+        num_nvl_ranks = ep_size
     else:
         if _moe_ep_group_is_one_nvlink_clique():
             # GB200/GB300 NVL72: every tray in the rack shares one NVLink domain.
-            num_nvl_ranks = None
+            num_nvl_ranks = ep_size
         elif ep_size % nnodes != 0:
             raise ValueError(
                 f"UltraEP needs the EP group evenly spread across nodes to use "
@@ -244,15 +250,13 @@ def ultraep_placement_kwargs(moe_load_balancer) -> dict:
         else:
             num_nvl_ranks = ep_size // nnodes
 
-    if num_nvl_ranks is None:
-        if ep_size > _MAX_GPUS_PER_NVL:
-            raise ValueError(
-                f"UltraEP solves at most {_MAX_GPUS_PER_NVL} EP ranks per NVLink "
-                f"domain, but the EP group has {ep_size} ranks and would be "
-                f"solved as one domain; set SGLANG_EVENMOE_NUM_NVL_RANKS to the "
-                f"NVLink domain size."
-            )
-        return {}
+    if num_nvl_ranks == ep_size and ep_size > _MAX_GPUS_PER_NVL:
+        raise ValueError(
+            f"UltraEP solves at most {_MAX_GPUS_PER_NVL} EP ranks per NVLink "
+            f"domain, but the EP group has {ep_size} ranks and would be "
+            f"solved as one domain; set SGLANG_EVENMOE_NUM_NVL_RANKS to the "
+            f"NVLink domain size."
+        )
     if (
         num_nvl_ranks <= 0
         or num_nvl_ranks > _MAX_GPUS_PER_NVL
@@ -264,4 +268,9 @@ def ultraep_placement_kwargs(moe_load_balancer) -> dict:
             f"ep_size={ep_size}, num_nvl_ranks={num_nvl_ranks}); set "
             f"SGLANG_EVENMOE_NUM_NVL_RANKS to a valid NVLink domain size."
         )
-    return {"num_nvl_ranks": num_nvl_ranks}
+    return {
+        "policy_metadata": {
+            "rank": parallel.moe_ep_rank,
+            "num_nvl_ranks": num_nvl_ranks,
+        }
+    }

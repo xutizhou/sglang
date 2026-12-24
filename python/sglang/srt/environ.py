@@ -1654,7 +1654,7 @@ class Envs:
     SGLANG_ENABLE_ELASTIC_SCALE_REBALANCE = EnvBool(True)
     # EvenMoE UltraEP: EP ranks per NVLink domain. Unset lets SGLang pick: the
     # whole EP group on one node or an NVL72 clique, the GPUs per host on
-    # multi-node HGX.
+    # multi-node HGX. SGLang passes the choice in policy_metadata.
     SGLANG_EVENMOE_NUM_NVL_RANKS = EnvInt(None)
 
     # ===================================================================
